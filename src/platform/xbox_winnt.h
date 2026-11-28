@@ -153,32 +153,28 @@ typedef void             **PHANDLE, **LPHANDLE;
 typedef void              *HMODULE, *HINSTANCE, *HKEY, *HLOCAL, *HGLOBAL;
 typedef void              *HWND, *HDC, *HBITMAP, *HICON, *HMENU, *HCURSOR;
 
-/* PCONTEXT: Windows VEH register state. On Linux the equivalent is
- * ucontext_t*; we leave it opaque here since Linux callers don't use it. */
- 
-#ifdef __linux__
-/* On gcc these data structures are necessary  even if anyone is going to be used*/
-typedef union Register{
-	uint32_t X; // all register
-	uint8_t SR[4]; // Subregister
-} REG; 
+/* PCONTEXT: register state handed to a vectored exception handler.
+ *
+ * On Windows this is the real CONTEXT from <windows.h>. On Linux the VEH shim in
+ * win32_compat.c fills one of these from ucontext_t, runs the handlers, and
+ * copies it back -- so the field names must match what Windows callers use.
+ * The MMIO decoders in nv2a_mmio_hook.c and apu_mmio_hook.c read and write these
+ * directly and advance Rip past the faulting instruction, so this is not a
+ * decorative subset: a missing field is a mis-emulated GPU register write.
+ *
+ * Only x86-64 has a shim. On other architectures the platform layer traps via
+ * mmio_decode_a64.h, which works on ucontext_t directly and never sees a
+ * CONTEXT, so the opaque fallback stays correct there. */
 
-typedef uint32_t  IREG;
-
-typedef struct ProcessorCONTEXT{
-	// General
-	REG EAX;
-	REG EBX;
-	REG ECX;
-	REG EDX;
-	IREG ESI;
-	IREG EDI;
-	IREG ESP;
-	IREG EBP;
-	//  Instruction Pointer Flags
-	IREG EIP;
-	IREG EFlags;
-} *PCONTEXT;
+#if defined(__linux__) && defined(__x86_64__)
+typedef struct _CONTEXT {
+    uint64_t Rax, Rbx, Rcx, Rdx;
+    uint64_t Rsi, Rdi, Rbp, Rsp;
+    uint64_t R8, R9, R10, R11;
+    uint64_t R12, R13, R14, R15;
+    uint64_t Rip;
+    uint64_t EFlags;
+} CONTEXT, *PCONTEXT;
 #else
 typedef void              *PCONTEXT;
 #endif

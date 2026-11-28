@@ -2375,8 +2375,193 @@ VOID RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args)
     /* TODO: on Windows this does not return; SEH dispatch unimplemented. */
 }
 
+/* Vectored exception handling, implemented over sigaction.
+ *
+ * Three subsystems register VEH handlers -- the AC97 bus-master write trap, the
+ * watchpoint trap, and the NV2A MMIO trap -- and all three were silently inert
+ * here: this function used to accept the registration and never fire, so GPU and
+ * audio register accesses fell into plain memory and nothing ever answered them.
+ *
+ * Windows gets fault direction from ExceptionInformation[0]. Linux does not
+ * provide it, so it is decoded from the instruction at RIP (see below).
+ */
+
+#if defined(__x86_64__)
+#include <ucontext.h>
+
+#define VEH_MAX_HANDLERS 8
+
+static PVECTORED_EXCEPTION_HANDLER g_veh[VEH_MAX_HANDLERS];
+static int g_veh_count;
+static int g_veh_installed;
+static struct sigaction g_veh_old_segv, g_veh_old_bus;
+/* A fault raised while a handler is already running must not recurse into the
+ * same handlers -- it chains straight to the crash reporter instead. */
+static __thread int g_veh_busy;
+
+/* Direction of the faulting instruction: 1 store, 0 load, -1 undecided.
+ *
+ * Guessing wrong here turns a GPU register write into a read, so -1 is a real
+ * answer and callers must not invent one. Covers what compilers emit for
+ * volatile memory access, which is what the MEM* macros compile down to. */
+static int veh_instr_is_write(const uint8_t *ip)
+{
+    int len = 0, op;
+
+    for (;;) {                                   /* legacy prefixes + REX */
+        uint8_t b = ip[len];
+        if (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3) { len++; continue; }
+        if (b >= 0x40 && b <= 0x4F) { len++; continue; }
+        break;
+    }
+    op = ip[len];
+
+    if (op == 0x0F) {
+        uint8_t o2 = ip[len + 1];
+        if (o2 == 0xB6 || o2 == 0xB7 || o2 == 0xB4 || o2 == 0xB5) return 0; /* movzx/movsx */
+        return -1;
+    }
+    switch (op) {
+    case 0x88: case 0x89: case 0xC6: case 0xC7:      /* mov r/m, r | mov r/m, imm */
+        return ((ip[len + 1] >> 6) & 3) == 3 ? -1 : 1;
+    case 0x8A: case 0x8B: case 0xA0: case 0xA1:      /* mov r, r/m | mov a,m */
+        return 0;
+    case 0xA2: case 0xA3:                            /* mov m, a */
+        return 1;
+    case 0x84: case 0x85:                            /* test  */
+    case 0x38: case 0x39: case 0x3A: case 0x3B:      /* cmp   */
+    case 0x3C: case 0x3D:
+        return 0;
+    case 0x00: case 0x01: case 0x02: case 0x03:      /* add/or/adc/sbb */
+    case 0x08: case 0x09: case 0x0A: case 0x0B:
+    case 0x10: case 0x11: case 0x12: case 0x13:
+    case 0x20: case 0x21: case 0x22: case 0x23:      /* and/sub */
+    case 0x28: case 0x29: case 0x2A: case 0x2B:
+    case 0x30: case 0x31: case 0x32: case 0x33:      /* xor */
+    case 0xD0: case 0xD1: case 0xD2: case 0xD3:      /* shifts, rm is destination */
+        return ((ip[len + 1] >> 6) & 3) == 3 ? -1 : 1;
+    default:
+        return -1;
+    }
+}
+
+static void veh_fill(CONTEXT *c, const mcontext_t *m)
+{
+    c->Rax = m->gregs[REG_RAX]; c->Rbx = m->gregs[REG_RBX];
+    c->Rcx = m->gregs[REG_RCX]; c->Rdx = m->gregs[REG_RDX];
+    c->Rsi = m->gregs[REG_RSI]; c->Rdi = m->gregs[REG_RDI];
+    c->Rbp = m->gregs[REG_RBP]; c->Rsp = m->gregs[REG_RSP];
+    c->R8  = m->gregs[REG_R8];  c->R9  = m->gregs[REG_R9];
+    c->R10 = m->gregs[REG_R10]; c->R11 = m->gregs[REG_R11];
+    c->R12 = m->gregs[REG_R12]; c->R13 = m->gregs[REG_R13];
+    c->R14 = m->gregs[REG_R14]; c->R15 = m->gregs[REG_R15];
+    c->Rip = m->gregs[REG_RIP]; c->EFlags = m->gregs[REG_EFL];
+}
+
+static void veh_store(mcontext_t *m, const CONTEXT *c)
+{
+    m->gregs[REG_RAX] = c->Rax; m->gregs[REG_RBX] = c->Rbx;
+    m->gregs[REG_RCX] = c->Rcx; m->gregs[REG_RDX] = c->Rdx;
+    m->gregs[REG_RSI] = c->Rsi; m->gregs[REG_RDI] = c->Rdi;
+    m->gregs[REG_RBP] = c->Rbp; m->gregs[REG_RSP] = c->Rsp;
+    m->gregs[REG_R8]  = c->R8;  m->gregs[REG_R9]  = c->R9;
+    m->gregs[REG_R10] = c->R10; m->gregs[REG_R11] = c->R11;
+    m->gregs[REG_R12] = c->R12; m->gregs[REG_R13] = c->R13;
+    m->gregs[REG_R14] = c->R14; m->gregs[REG_R15] = c->R15;
+    m->gregs[REG_RIP] = c->Rip; m->gregs[REG_EFL] = c->EFlags;
+}
+
+static void veh_chain(int sig, siginfo_t *si, void *ucv, const struct sigaction *old)
+{
+    if (old && (old->sa_flags & SA_SIGINFO))      old->sa_sigaction(sig, si, ucv);
+    else if (old && old->sa_handler && old->sa_handler != SIG_DFL) old->sa_handler(sig);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void veh_sighandler(int sig, siginfo_t *si, void *ucv)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    CONTEXT c;
+    EXCEPTION_RECORD rec;
+    EXCEPTION_POINTERS ep;
+    int i;
+
+    if (g_veh_busy || g_veh_count == 0 || si == NULL)
+        veh_chain(sig, si, ucv, sig == SIGSEGV ? &g_veh_old_segv : &g_veh_old_bus);
+
+    g_veh_busy = 1;
+    veh_fill(&c, &uc->uc_mcontext);
+
+    memset(&rec, 0, sizeof rec);
+    rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    rec.ExceptionAddress = si->si_addr;
+    rec.NumberParameters = 2;
+    rec.ExceptionInformation[0] = (ULONG_PTR)veh_instr_is_write((const uint8_t *)c.Rip);
+    rec.ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
+    ep.ExceptionRecord = &rec;
+    ep.ContextRecord = &c;
+
+    for (i = 0; i < g_veh_count; i++) {
+        if (g_veh[i] && g_veh[i](&ep) == EXCEPTION_CONTINUE_EXECUTION) {
+            veh_store(&uc->uc_mcontext, &c);
+            g_veh_busy = 0;
+            return;
+        }
+    }
+    g_veh_busy = 0;
+    veh_chain(sig, si, ucv, sig == SIGSEGV ? &g_veh_old_segv : &g_veh_old_bus);
+}
+
+static void veh_install(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = veh_sighandler;
+    /* SA_NODEFER: a fault inside a handler re-enters and chains out via
+     * g_veh_busy, rather than escalating to SIG_DFL mid-emulation. */
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &g_veh_old_segv);
+    sigaction(SIGBUS,  &sa, &g_veh_old_bus);
+    g_veh_installed = 1;
+}
+
+PVOID AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler)
+{
+    if (!Handler) return NULL;
+    if (!g_veh_installed) veh_install();
+    if (g_veh_count >= VEH_MAX_HANDLERS) {
+        fprintf(stderr, "[win32_compat] VEH table full; handler refused\n");
+        return NULL;
+    }
+    if (First)
+        memmove(&g_veh[1], &g_veh[0], g_veh_count * sizeof g_veh[0]);
+    g_veh[First ? 0 : g_veh_count] = Handler;
+    g_veh_count++;
+    return Handler;   /* Windows returns a handle; the function pointer will do */
+}
+
+ULONG RemoveVectoredExceptionHandler(PVOID h)
+{
+    int i;
+    for (i = 0; i < g_veh_count; i++) {
+        if (g_veh[i] == h) {
+            memmove(&g_veh[i], &g_veh[i + 1],
+                    (g_veh_count - i - 1) * sizeof g_veh[0]);
+            g_veh_count--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#else /* !__x86_64__: no CONTEXT<->ucontext bridge here */
+
 PVOID AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler)
 { (void)First; (void)Handler; return NULL; }   /* TODO: wire to sigaction */
 ULONG RemoveVectoredExceptionHandler(PVOID h) { (void)h; return 1; }
+
+#endif /* __x86_64__ */
 
 #endif /* !_WIN32 */
