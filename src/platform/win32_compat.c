@@ -1039,11 +1039,44 @@ static DWORD_PTR process_mask_capture(void)
     return mask;
 }
 
+#define W32_ALT_STACK_SIZE (128 * 1024)
+
+static void w32_alt_stack_release(void *p) { free(p); }
+
+/* Give this thread an alternate signal stack.
+ *
+ * sigaltstack is per-thread. A handler flagged SA_ONSTACK but installed once
+ * from the main thread has nowhere to run when a worker overruns its own stack,
+ * so the report dies with the fault it was trying to record and the crash looks
+ * silent -- which is exactly what happened: the handler ran, printed one line,
+ * and died reaching anything deeper. */
+static void *w32_alt_stack_install(void)
+{
+    stack_t ss;
+    void *sp = malloc(W32_ALT_STACK_SIZE);
+
+    if (!sp)
+        return NULL;
+    memset(&ss, 0, sizeof ss);
+    ss.ss_sp = sp;
+    ss.ss_size = W32_ALT_STACK_SIZE;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) {
+        free(sp);
+        return NULL;
+    }
+    return sp;
+}
+
 static void *thread_trampoline(void *arg)
 {
     w32_object *o = (w32_object *)arg;
     t_self_obj = o;
     t_tid      = o->tid;
+
+    /* Freed by the cleanup handler so it also runs when the thread leaves
+     * through ExitThread rather than returning. */
+    pthread_cleanup_push(w32_alt_stack_release, w32_alt_stack_install());
 
 #if defined(__linux__)
     /* The process mask, not the creator's: see process_mask_capture. */
@@ -1074,6 +1107,7 @@ static void *thread_trampoline(void *arg)
     pthread_mutex_unlock(&o->lock);
 
     obj_release(o);   /* drop the trampoline's reference */
+    pthread_cleanup_pop(0);
     return NULL;
 }
 
