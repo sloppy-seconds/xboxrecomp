@@ -1225,6 +1225,10 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_MISC                   0x11
 #define XC_DVD_REGION             0x12
 #define XC_MAX_OS                 0xFF
+/* EEPROM config-block-1 ids. Titles pass these straight to
+ * ExQueryNonVolatileSetting alongside the XC_* ids above, so both namespaces
+ * reach the same switch. */
+#define XC1_AV_REGION             0x103
 
 /* Older spellings kept so existing call sites still build. */
 #define XC_PARENTAL_CONTROL       XC_P_CONTROL_GAMES

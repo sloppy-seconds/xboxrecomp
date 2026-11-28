@@ -242,6 +242,21 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         }
         break;
 
+    case XC1_AV_REGION:
+        /* The 4-byte AvRegion a retail NTSC console reports (00 01 40 00).
+         * Titles read byte 1 to choose a boot resolution: Destroy All Humans
+         * accepts 1, 2 or 3 and otherwise leaves its engine width/height at
+         * zero, which it then hands to Direct3D_CreateDevice as a 0x0 present
+         * window - and the call fails with E_FAIL before any frame buffer is
+         * allocated.  A zero-filled answer therefore does not degrade the
+         * picture, it stops the game from starting. */
+        if (ValueLength >= sizeof(ULONG)) {
+            *(PULONG)Value = 0x00400100;
+            if (Type) *Type = 4; /* REG_DWORD */
+            if (ResultLength) *ResultLength = sizeof(ULONG);
+        }
+        break;
+
     case XC_AUDIO:
         /* Stereo PCM matches the two-channel host output. 1 means mono;
          * advertising AC3 requires an encoded-output path. */
