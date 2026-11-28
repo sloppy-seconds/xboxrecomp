@@ -29,7 +29,14 @@ static int g_mmio_decode_fail = 0;
  * (regardless of whether the MMIO hook is active). Keep its definition
  * outside the Win32 guard. */
 
-#if defined(_WIN32)
+/* The model and the x86-64 access decoder are platform-neutral; only the trap
+ * mechanism differs. Linux/x86-64 has one (nv2a_posix_veh below), so the body
+ * below compiles for both. Other platforms keep the inert fallback. */
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 /* PVIDEO's registers are written by the title's thread through the MMIO
  * hook and read by the window thread for scanout. */
@@ -397,6 +404,56 @@ static bool decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
  * Public API
  * ============================================================ */
 
+#if !defined(_WIN32)
+/* Routes a trapped register write into the model.
+ *
+ * Registered by nv2a_hook_init() below, so it has to be declared before it.
+ */
+static int g_nv2a_unhandled;
+static int g_nv2a_trace;
+
+static LONG nv2a_posix_veh(PEXCEPTION_POINTERS ep)
+{
+    uintptr_t addr = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+    uint32_t va = (uint32_t)(addr - (uintptr_t)g_mem_offset);
+
+    /* Unsigned wrap handles the below-range case for free. */
+    if (va - NV2A_MMIO_BASE >= 0x01000000u)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    /* ExceptionInformation[0]: 1 = store, 0 = load, -1 = undecided.
+     * Under PROT_READ only stores fault, so anything else is not ours. */
+    if (ep->ExceptionRecord->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    /* Which registers does the title actually poke? Worth knowing before
+     * modelling anything, and cheap enough to leave in behind a flag. */
+    if (g_nv2a_trace && g_nv2a_unhandled < 4096) {
+        uint32_t v = 0;
+        /* The page is read-only, but the previous value is still readable. */
+        fprintf(stderr, "[NV2A] write 0x%08X (offset 0x%06X) prev=0x%08X\n",
+                va, va - NV2A_MMIO_BASE, *(const volatile uint32_t *)addr);
+        (void)v;
+    }
+
+    if (nv2a_hook_handle_mmio(ep->ContextRecord, addr, va, 1))
+        return EXCEPTION_CONTINUE_EXECUTION;
+
+    /* Undecoded or unmodelled. Let the store land rather than kill the title,
+     * but say so: a silently dropped GPU register write is the bug that takes a
+     * week to find, and "it crashed" would hide it. */
+    if (g_nv2a_unhandled < 5) {
+        g_nv2a_unhandled++;
+        fprintf(stderr, "[NV2A] unhandled write 0x%08X (offset 0x%06X)\n",
+                va, va - NV2A_MMIO_BASE);
+    }
+    if (mprotect((void *)(addr & ~(uintptr_t)0xFFF), 0x1000,
+                 PROT_READ | PROT_WRITE) != 0)
+        return EXCEPTION_CONTINUE_SEARCH;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif /* !_WIN32 */
+
 void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
 {
     g_mem_offset = xbox_mem_offset;
@@ -424,6 +481,7 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
      * BUFFER, and the scanout would never see a frame. Fault that one page so
      * its accesses come here; the title's handler routes them, which is why
      * this is done only once it has installed the hook. */
+#if defined(_WIN32)
     {
         DWORD old_protect;
         void *page = (void *)((uintptr_t)(NV2A_MMIO_BASE + NV2A_PVIDEO_MMIO) +
@@ -432,6 +490,35 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
             fprintf(stderr, "[NV2A] PVIDEO registers not trapped (error %lu); "
                     "the video overlay will not show\n", GetLastError());
     }
+#else
+    /* PROT_READ, not PROT_NONE, and that choice is load-bearing.
+     *
+     * A title commands the GPU by *writing* registers, so trapping writes is
+     * what routes the GPU. Reads must keep working untouched, because the DMA
+     * ack thread and the hang watchdog read NV2A USER registers from host code
+     * (xbox_memory_layout.c reads regs+0x600800 and the PUT/GET pair).
+     * PROT_NONE would fault our own readers and take the process down inside
+     * its own signal handler.
+     *
+     * Consequence to remember: a register READ returns whatever the backing
+     * store holds, not a value the model computed. A title that sets a bit and
+     * polls until the GPU clears it only completes if the write handler also
+     * lands the cleared value in that store.
+     */
+    {
+        void *ap = (void *)((uintptr_t)NV2A_MMIO_BASE + g_mem_offset);
+        if (mprotect(ap, 0x01000000, PROT_READ) != 0)
+            fprintf(stderr, "[NV2A] could not write-trap the register aperture; "
+                    "GPU writes stay inert\n");
+        else
+            fprintf(stderr, "[NV2A] register aperture write-trapped: %p (16 MB)\n", ap);
+        AddVectoredExceptionHandler(1, nv2a_posix_veh);
+        {
+            const char *t = getenv("RECOMP_NV2A_TRACE");
+            g_nv2a_trace = (t && *t && *t != '0');
+        }
+    }
+#endif
 }
 
 bool nv2a_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
@@ -468,7 +555,8 @@ bool nv2a_hook_handle_vram(uintptr_t fault_addr, uint32_t fault_xbox_va)
     return false;
 }
 
-#else /* !_WIN32 -- SIGSEGV-based MMIO trapping deferred to main.c port */
+/* !_WIN32 && !x86_64: no trap implemented on this platform */
+#else
 
 bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4])
 { (void)regs; return false; }
