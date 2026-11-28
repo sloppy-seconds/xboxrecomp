@@ -26,6 +26,7 @@
 #include <setjmp.h>
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
+#include <fcntl.h>    /* O_WRONLY, for /proc/self/mem on POSIX */
 #endif
 
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
@@ -588,7 +589,21 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
 
 static void *g_ac97_page = NULL;      /* host address of the trapped page */
 static void *g_ac97_veh  = NULL;
+/* A descriptor on /proc/self/mem, so an emulated store can be applied without
+ * ever making the guest's page writable. See ac97_posix_wr. */
+static int g_ac97_mem = -1;
 static RECOMP_TLS int s_ac97_stepping = 0;
+
+/* Apply one byte to the trapped page without taking the page writable.
+ * Falls back to a plain store, which is only safe while the page is open. */
+static void ac97_poke8(uint32_t off, uint8_t v)
+{
+    if (g_ac97_mem >= 0 &&
+            pwrite(g_ac97_mem, &v, 1,
+                   (off_t)(uintptr_t)((char *)g_ac97_page + off)) == 1)
+        return;
+    *(volatile uint8_t *)((char *)g_ac97_page + off) = v;
+}
 
 static void ac97_clear_reset_bits(uint32_t written_off)
 {
@@ -621,13 +636,13 @@ static void ac97_clear_reset_bits(uint32_t written_off)
         volatile uint8_t *r =
             (volatile uint8_t *)((char *)g_ac97_page + written_off);
         if (*r & AC97_RR)
-            *r = (uint8_t)(*r & ~AC97_RR);
+            ac97_poke8(written_off, (uint8_t)(*r & ~AC97_RR));
     }
 
     for (off = 0x10B; off < 0x180; off += 0x10) {
         volatile uint8_t *r = (volatile uint8_t *)((char *)g_ac97_page + off);
         if (*r & AC97_RR)
-            *r = (uint8_t)(*r & ~AC97_RR);
+            ac97_poke8(off, (uint8_t)(*r & ~AC97_RR));
     }
 }
 
@@ -696,7 +711,24 @@ static uint64_t ac97_posix_rd(void *dev, uint32_t off, int size)
 
 static void ac97_posix_wr(void *dev, uint32_t off, uint64_t v, int size)
 {
-    memcpy((char *)dev + off, &v, size > 8 ? 8 : size);
+    char *dst = (char *)dev + off;
+
+    if (size > 8)
+        size = 8;
+    /* Through the kernel, so the guest's page never becomes writable.
+     *
+     * The alternative - open the page, store, close it - has a window in which
+     * a store from another guest thread is invisible, and titles that raise a
+     * channel's RR bit read it back exactly once and then spin on the register
+     * they read. A missed clear is not a slow recovery for them, it is a thread
+     * lost for the rest of the run, and the other threads carry on so nothing
+     * downstream notices. Writing through /proc/self/mem leaves the page
+     * read-only permanently: every store traps and none can be missed. */
+    if (g_ac97_mem >= 0 &&
+            pwrite(g_ac97_mem, &v, (size_t)size,
+                   (off_t)(uintptr_t)dst) == (ssize_t)size)
+        return;
+    memcpy(dst, &v, (size_t)size);   /* only safe while the page is open */
 }
 
 /* POSIX arm64 half of the AC'97 write trap: the page is PROT_READ, so a
@@ -727,9 +759,16 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
      * DirectSound's single-threaded init never does. */
     while (__atomic_exchange_n(&g_ac97_posix_lock, 1, __ATOMIC_ACQUIRE))
         ;
-    /* Not opened: the emulated store would fault again on this thread,
+    /* With the kernel path the page never changes protection, so there is no
+     * window for a store to slip through. Without it the store has to be
+     * applied in place, which needs the page writable for the length of the
+     * emulation - and a store from another thread in that window is invisible.
+     *
+     * Not opened: the emulated store would fault again on this thread,
      * which holds the lock it would then spin on. Let it be reported. */
-    if (mprotect(g_ac97_page, g_ac97_hsize, PROT_READ | PROT_WRITE) != 0) {
+    int via_kernel = g_ac97_mem >= 0;
+    if (!via_kernel &&
+            mprotect(g_ac97_page, g_ac97_hsize, PROT_READ | PROT_WRITE) != 0) {
         __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
         return 0;
     }
@@ -744,7 +783,8 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
 #endif
     if (ok)
         ac97_clear_reset_bits((uint32_t)(fault - (uintptr_t)g_ac97_page));
-    mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
+    if (!via_kernel)
+        mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
     __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
     return ok;
 }
@@ -771,6 +811,12 @@ static void ac97_arm_write_trap(void)
     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
 #if !defined(_WIN32)
     (void)old;
+    /* Best available way to apply an emulated store: through the kernel, so the
+     * guest page stays read-only and no store can slip past the trap unseen.
+     * If it is absent or unwritable the handler falls back to the mprotect
+     * window, with the race that implies. */
+    if (g_ac97_mem < 0)
+        g_ac97_mem = open("/proc/self/mem", O_WRONLY | O_CLOEXEC);
     /* Every POSIX host, not just arm64. The fault dispatcher bounds the trap by
      * g_ac97_hsize, so leaving it zero on x86-64 Linux put every trapped write
      * outside the range: the page was read-only, the store faulted, and the
