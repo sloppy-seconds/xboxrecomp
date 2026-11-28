@@ -590,7 +590,7 @@ static void *g_ac97_page = NULL;      /* host address of the trapped page */
 static void *g_ac97_veh  = NULL;
 static RECOMP_TLS int s_ac97_stepping = 0;
 
-static void ac97_clear_reset_bits(void)
+static void ac97_clear_reset_bits(uint32_t written_off)
 {
     /* Every bus-master channel, not the three a PC AC'97 has.
      *
@@ -602,6 +602,27 @@ static void ac97_clear_reset_bits(void)
      * NABM block is both simpler and right: +0x0B is the control byte of
      * whatever channel lives there, and RR is the same bit in all of them. */
     uint32_t off;
+
+    /* Plus the channel the title actually just poked, whatever its offset.
+     * Destroy All Humans sets RR at +0x187, past the end of the sweep, and then
+     * spins on the bit it set itself:
+     *
+     *     mov  byte [reg], 2      ; raise RR
+     *     mov  cl, byte [reg]
+     *     and  cl, 2
+     *   L:jne  L                  ; wait for the controller to drop it
+     *
+     * A fixed list of channel control bytes is a guess at how many channels
+     * exist, and every title that walks a wider table than the list re-creates
+     * the spin. Clearing the offset that was written answers the transaction
+     * instead of the guess, so the list stops being load-bearing.
+     * Pass ~0 when the write's offset is not known. */
+    if (written_off != (uint32_t)~0u && written_off < AC97_TRAP_BYTES) {
+        volatile uint8_t *r =
+            (volatile uint8_t *)((char *)g_ac97_page + written_off);
+        if (*r & AC97_RR)
+            *r = (uint8_t)(*r & ~AC97_RR);
+    }
 
     for (off = 0x10B; off < 0x180; off += 0x10) {
         volatile uint8_t *r = (volatile uint8_t *)((char *)g_ac97_page + off);
@@ -626,7 +647,7 @@ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
      * mid-step. */
     if (code == EXCEPTION_SINGLE_STEP && s_ac97_stepping) {
         s_ac97_stepping = 0;
-        ac97_clear_reset_bits();
+        ac97_clear_reset_bits((uint32_t)~0u);
         VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_READONLY, &old);
         ep->ContextRecord->EFlags &= ~0x100u;   /* clear TF */
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -722,7 +743,7 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
                              g_ac97_page, ac97_posix_rd, ac97_posix_wr);
 #endif
     if (ok)
-        ac97_clear_reset_bits();
+        ac97_clear_reset_bits((uint32_t)(fault - (uintptr_t)g_ac97_page));
     mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
     __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
     return ok;
