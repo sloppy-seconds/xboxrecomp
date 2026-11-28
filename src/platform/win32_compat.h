@@ -373,7 +373,9 @@ typedef struct _XINPUT_STATE {
     DWORD          dwPacketNumber;
     XINPUT_GAMEPAD Gamepad;
 } XINPUT_STATE;
-DWORD XInputGetState(DWORD idx, XINPUT_STATE *state);
+/* See win32_compat.c: the POSIX stub is host_XInputGetState so it cannot
+ * collide with a title's own lifted XInputGetState. */
+DWORD host_XInputGetState(DWORD idx, XINPUT_STATE *state);
 
 #define XINPUT_GAMEPAD_DPAD_UP        0x0001
 #define XINPUT_GAMEPAD_DPAD_DOWN      0x0002

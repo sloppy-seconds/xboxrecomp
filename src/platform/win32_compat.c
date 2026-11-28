@@ -1866,8 +1866,16 @@ BOOL    PeekMessageA(LPMSG m, HWND w, UINT a, UINT b, UINT f)
 BOOL    TranslateMessage(const MSG *m) { (void)m; return TRUE; }
 LRESULT DispatchMessageA(const MSG *m) { (void)m; return 0; }
 
-/* XInput stub: real gamepad is wired through input_compat (SDL2). */
-DWORD XInputGetState(DWORD idx, XINPUT_STATE *state)
+/* XInput stub: real gamepad is wired through input_compat (SDL2).
+ *
+ * Named host_XInputGetState rather than XInputGetState on purpose. Titles
+ * statically link XDK's XInput library, so a recompiled title defines its own
+ * XInputGetState lifted from the guest image, and the two collide at link time
+ * (`multiple definition of XInputGetState`). The guest owns that name; the
+ * compat stub does not, and it must not be resolved by making this one weak --
+ * the lifted function takes no host arguments and reads guest registers, so
+ * binding xinput_device.c to it would be silently wrong. */
+DWORD host_XInputGetState(DWORD idx, XINPUT_STATE *state)
 { (void)idx; if (state) memset(state, 0, sizeof(*state)); return ERROR_DEVICE_NOT_CONNECTED; }
 
 BOOL TerminateProcess(HANDLE process, UINT exitCode)
