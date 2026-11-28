@@ -1145,6 +1145,18 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
         }
     }
 
+    if (xbox_va && getenv("RECOMP_CONTIG_CALLERS")) {
+        /* Which subsystem filled the arena is the question a refusal cannot
+         * answer on its own: by the time one fails, the arena is already full
+         * of allocations that each looked reasonable on their own. */
+        static long budget = -1;
+        if (budget < 0)
+            budget = strtol(getenv("RECOMP_CONTIG_CALLERS"), NULL, 0);
+        if (budget-- > 0)
+            fprintf(stderr, "  [CONTIG] caller 0x%08X size=%u -> 0x%08X\n",
+                    g_xbox_kernel_caller, size, xbox_va);
+    }
+
     if (KERNEL_LOG_ON_HALF()) {
         fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemoryEx: size=%u align=%u → Xbox VA 0x%08X\n",
                 size, align, xbox_va);
@@ -1160,10 +1172,26 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
 static void bridge_MmFreeContiguousMemory(void)
 {
     uint32_t addr = STACK_ARG(0);
+    int fell_through_heap;
+    static int trace = -1;
+
+    if (trace < 0)
+        trace = getenv("RECOMP_CONTIG_CALLERS") ? 1 : 0;
     /* Contiguous blocks come from their own arena, not the heap: passing
      * them to xbox_HeapFree found nothing, so none ever came back. */
-    if (!xbox_ContiguousFree(addr))
+    fell_through_heap = !xbox_ContiguousFree(addr);
+    if (fell_through_heap)
         xbox_HeapFree(addr);
+    /* Paired with the allocation line: a title that probes the arena by
+     * allocating and freeing in a loop looks identical to one that hoards it
+     * unless the frees are visible too. "accepted" is what the bridge can tell;
+     * whether the pages actually came back is the [CONTIG] free line's job, and
+     * with reclaim off nothing is reclaimed and no such line appears. */
+    if (trace)
+        fprintf(stderr, "  [CONTIG] free  0x%08X %s caller 0x%08X\n", addr,
+                fell_through_heap ? "not in arena -> heap"
+                                  : "accepted",
+                g_xbox_kernel_caller);
     g_eax = 0;
 }
 
