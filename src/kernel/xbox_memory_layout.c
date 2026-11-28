@@ -690,6 +690,8 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
 {
     int ok;
 
+    if (!g_ac97_page)
+        return 0;
     if (!g_ac97_page || fault < (uintptr_t)g_ac97_page
             || fault >= (uintptr_t)g_ac97_page + g_ac97_hsize)
         return 0;
@@ -746,8 +748,14 @@ static void ac97_arm_write_trap(void)
     return;
 #endif
     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
-#if !defined(_WIN32) && defined(__aarch64__)
+#if !defined(_WIN32)
     (void)old;
+    /* Every POSIX host, not just arm64. The fault dispatcher bounds the trap by
+     * g_ac97_hsize, so leaving it zero on x86-64 Linux put every trapped write
+     * outside the range: the page was read-only, the store faulted, and the
+     * handler answered "not mine" and let it be reported as a crash. The
+     * decoder this path needs, mmio_emulate_x86_64, is exactly why the guard
+     * above exempts x86-64 Linux from "no decoder on this host". */
     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
     if (g_ac97_hsize < AC97_TRAP_BYTES)
         g_ac97_hsize = AC97_TRAP_BYTES;

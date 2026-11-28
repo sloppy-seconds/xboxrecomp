@@ -2507,8 +2507,19 @@ static void veh_store(mcontext_t *m, const CONTEXT *c)
 
 static void veh_chain(int sig, siginfo_t *si, void *ucv, const struct sigaction *old)
 {
-    if (old && (old->sa_flags & SA_SIGINFO))      old->sa_sigaction(sig, si, ucv);
-    else if (old && old->sa_handler && old->sa_handler != SIG_DFL) old->sa_handler(sig);
+    /* A handler that returns has handled the fault: that is POSIX's whole
+     * convention for resuming. Falling through to SIG_DFL + raise here meant a
+     * downstream handler that legitimately serviced an MMIO access and returned
+     * was killed anyway, and the process died one instruction after the fault it
+     * had just recovered from. Only the absence of a handler may be fatal. */
+    if (old && (old->sa_flags & SA_SIGINFO)) {
+        old->sa_sigaction(sig, si, ucv);
+        return;
+    }
+    if (old && old->sa_handler && old->sa_handler != SIG_DFL) {
+        old->sa_handler(sig);
+        return;
+    }
     signal(sig, SIG_DFL);
     raise(sig);
 }
