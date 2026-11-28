@@ -512,6 +512,30 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
                     "GPU writes stay inert\n");
         else
             fprintf(stderr, "[NV2A] register aperture write-trapped: %p (16 MB)\n", ap);
+
+        /* The PFIFO DMA_PUT/GET pair at aperture offset 0x800040/0x800044 has
+         * to stay writable, and this is easy to get wrong.
+         *
+         * The toolkit's DMA ack thread and pushbuffer scanner read those two
+         * registers straight out of the backing store (xbox_memory_layout.c
+         * reads g_nv2a_memory + NV2A_USER_DMA_PUT). Trapping the write feeds
+         * the model but leaves the value out of RAM, so the ack thread reads 0,
+         * never scans a pushbuffer, and the title spins waiting for a GPU that
+         * was never told the work existed. Trapping this page made the boot log
+         * go from "PUT=0x80D280" to "PUT=0" -- strictly worse.
+         *
+         * Letting the store land in RAM is the toolkit's designed path for this
+         * pair; the scanner then drives the executor from the real value. */
+        {
+            void *pfifo_user =
+                (void *)((uintptr_t)NV2A_MMIO_BASE + 0x800000u + g_mem_offset);
+            if (mprotect(pfifo_user, 0x1000, PROT_READ | PROT_WRITE) != 0)
+                fprintf(stderr, "[NV2A] PFIFO DMA page still trapped; "
+                        "the ack thread will read DMA_PUT as 0\n");
+            else
+                fprintf(stderr, "[NV2A] PFIFO DMA_PUT/GET page left writable "
+                        "(ack thread reads it from RAM)\n");
+        }
         AddVectoredExceptionHandler(1, nv2a_posix_veh);
         {
             const char *t = getenv("RECOMP_NV2A_TRACE");
