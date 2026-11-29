@@ -729,6 +729,16 @@ const NV2ABlockInfo blocktable[NV_NUM_BLOCKS] = {
 
 uint64_t nv2a_mmio_read(NV2AState *d, hwaddr addr, unsigned int size)
 {
+    /* NV_PGRAPH_TILE_STATUS. The generic PGRAPH register file echoes back
+     * whatever the title stored, and D3D's SetTileNoWait writes a value whose
+     * low bits are the BUSY and DIRTY flags -- so a title that polls this after
+     * programming a tile operation reads its own kick back as "still busy"
+     * and waits forever. There is no tile engine here to be busy: a tile
+     * request is satisfied the moment it is accepted, so idle is the truthful
+     * answer, not a shortcut. Destroy All Humans hung in D3DDevice_Reset ->
+     * CDevice_InitializeFrameBuffers -> D3D_SetTileNoWait on exactly this. */
+    if (addr == 0x400910)
+        return 0;
     /* Find which block handles this address */
     for (int i = 0; i < NV_NUM_BLOCKS; i++) {
         if (!blocktable[i].name) continue;
