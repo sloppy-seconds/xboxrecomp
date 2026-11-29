@@ -56,6 +56,9 @@ extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowSetAA(uint32_t sy);
 extern uint32_t xbox_Nv2aFenceWordVa(void);
 extern int nv2a_pb_dma_walk(void);   /* nv2a_pb_scan.c: RECOMP_PB_WALK=dma */
+/* Store one guest-visible NV2A register in the model the guest's own reads are
+ * served from (nv2a_core.c). Returns 0 when there is no model. */
+int nv2a_reg_model_write(uint32_t offset, uint32_t value);
 extern void xbox_FramebufferWindowStart(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 
@@ -4195,6 +4198,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (subch == 0 && method == 0x1D70 && s_sem_va) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         *(volatile uint32_t *)(mem + s_sem_va) = param;
+        /* Publish the PGRAPH latch in the same breath.
+         *
+         * The title's wait is ((latch ^ (sem << 2)) & 0x7C) == 0 -- it compares
+         * the two bit for bit, so a release that moves one and not the other
+         * leaves it spinning forever. The kick marker does carry the same fence,
+         * but it arrives with the pushbuffer and only for the kicks the walk
+         * actually follows: here three markers arrived while the counter ran to
+         * 2363, so the latch was still describing the third kick thousands of
+         * releases later. The release is the event the title is waiting for, so
+         * it is what the latch has to track. */
+        xbox_Nv2aRegCommitWrite(0x400B10, (uint32_t)(param << 2));
         return;
     }
     if (!s_exec_inited) {
@@ -4294,7 +4308,19 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
             }
         }
-        *r = param;
+        /* The aperture is committed memory on some runtimes and a fault-trapped
+         * hole on others, and the difference is invisible from here: the pointer
+         * is non-NULL either way. Storing into the hole does not store. The
+         * fault handler decodes the faulting instruction against the *guest*
+         * context, so a host-internal store is serviced with whatever the guest
+         * happened to hold in that register, and the latch is discarded -- the
+         * page reports unmapped to mincore(). Write it through the model the
+         * guest's own reads are served from instead, which is the same place a
+         * real GPU's latch would be. */
+        /* Commit-then-store: the page may not exist yet, and a store into a
+         * hole here is silently eaten. See xbox_Nv2aRegCommitWrite. */
+        if (!xbox_Nv2aRegCommitWrite(0x400B10, param))
+            nv2a_reg_model_write(0x400B10, param);
         return;
     }
     if (subch != 0) {                      /* 3D class lives on subchannel 0 */

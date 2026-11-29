@@ -757,6 +757,25 @@ void nv2a_mmio_write(NV2AState *d, hwaddr addr, uint64_t val, unsigned int size)
                  (unsigned long long)addr, (unsigned long long)val);
 }
 
+/* Store one guest-visible register in the model, bypassing the aperture.
+ *
+ * A runtime that leaves the register range unmapped so guest accesses fault is
+ * read and written through nv2a_mmio_read/write by the fault handler. Code
+ * inside the runtime cannot use the aperture pointer for those addresses: the
+ * store faults, and the handler decodes it against the guest context, so it
+ * services a host-internal store with the guest's register value and the write
+ * is lost without a trace. This is the path that actually reaches the model.
+ * Returns 0 when there is no model to write to. */
+int nv2a_reg_model_write(uint32_t offset, uint32_t value)
+{
+    NV2AState *d = nv2a_get_state();
+
+    if (!d)
+        return 0;
+    nv2a_mmio_write(d, (hwaddr)offset, value, 4);
+    return 1;
+}
+
 /* ============================================================
  * Standalone initialization
  * ============================================================ */

@@ -1524,6 +1524,40 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
     return (volatile uint32_t *)((char *)g_nv2a_memory + offset);
 }
 
+/* Store a register into the aperture for good, committing its page first.
+ *
+ * The aperture is 16 MB of address space but the pages inside it appear on
+ * demand -- a read of /proc/self/maps while a title is running shows single
+ * 4 KB VMAs where the register file should be contiguous. A store to a page
+ * that is not there yet does not simply fail: it faults, the fault handler
+ * decodes it as a guest MMIO access (against the guest's registers, which is
+ * wrong for a store made inside the runtime), steps over it, and maps the page
+ * zeroed so the guest's own read can proceed. The latch is gone and nothing
+ * says so -- the title then waits forever on a register that reads zero.
+ *
+ * So commit the page first, then store. MAP_FIXED is deliberate: the address is
+ * inside a range this file already owns. */
+int xbox_Nv2aRegCommitWrite(uint32_t offset, uint32_t value)
+{
+    volatile uint32_t *r = xbox_Nv2aRegPtr(offset);
+
+    if (!r)
+        return 0;
+#if !defined(_WIN32)
+    {
+        unsigned char resident;
+        void *page = (void *)((uintptr_t)r & ~(uintptr_t)0xFFFu);
+
+        if (mincore(page, 4096, &resident) != 0
+                || !mmap(page, 4096, PROT_READ | PROT_WRITE,
+                         MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE, -1, 0))
+            return 0;
+    }
+#endif
+    *r = value;
+    return *r == value;
+}
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;

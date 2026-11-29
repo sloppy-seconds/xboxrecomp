@@ -182,6 +182,9 @@ void xbox_Nv2aFrameCounterFlip(void);
 /* A word of the NV2A register file (offset from the register base); NULL until
  * the aperture is mapped. */
 volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
+/* Store a register into the aperture, committing its page first. Returns 1 only
+ * if the value is readable back afterwards. */
+int xbox_Nv2aRegCommitWrite(uint32_t offset, uint32_t value);
 /* Registered counters the title turned out to move itself (its vblank DPC),
  * which the toolkit has stopped bumping; for the [GPU] report. */
 uint32_t xbox_Nv2aFrameCountersOwned(void);
