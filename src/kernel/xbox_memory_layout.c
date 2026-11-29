@@ -1606,13 +1606,15 @@ int xbox_Nv2aRegWrite(uint32_t offset, uint32_t value)
 static void nv2a_refresh_fence_latch(volatile uint32_t *regs)
 {
     static int cached = -1;
-    uint32_t va;
-    uint32_t sem;
+    static uint32_t last_sem;
+    static uint32_t last_change_ms;
+    uint32_t va, sem, now;
 
     (void)regs;
     if (cached < 0) {
         const char *e = getenv("RECOMP_FENCE_LATCH");
-        cached = (e && strcmp(e, "progress") == 0) ? 1 : 0;
+        cached = (e && strcmp(e, "progress") == 0) ? 1
+                 : (e && strcmp(e, "stuck") == 0) ? 2 : 0;
     }
     if (!cached)
         return;
@@ -1620,7 +1622,29 @@ static void nv2a_refresh_fence_latch(volatile uint32_t *regs)
     if (!va)
         return;
     sem = *(volatile uint32_t *)((char *)xbox_GetMemoryOffset() + va);
-    xbox_Nv2aRegWrite(0x400B10, sem << 2);
+    if (cached == 1) {
+        xbox_Nv2aRegWrite(0x400B10, sem << 2);
+        return;
+    }
+
+    /* "stuck": only break a wait that has actually stalled.
+     *
+     * Forcing the latch every tick made things worse than leaving it alone --
+     * normal pacing needs the latch to lag. So watch the fence word instead:
+     * while it moves, the title is making progress and nothing is forced. Once
+     * it has not moved for 50 ms the title is parked in the wait for a release
+     * that is not coming, and the walk has already consumed everything it was
+     * given, so reporting "caught up" is true and unblocks it. */
+    now = GetTickCount();
+    if (sem != last_sem) {
+        last_sem = sem;
+        last_change_ms = now;
+        return;
+    }
+    if (!last_change_ms)
+        last_change_ms = now;
+    if ((now - last_change_ms) >= 50u)
+        xbox_Nv2aRegWrite(0x400B10, sem << 2);
 }
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
