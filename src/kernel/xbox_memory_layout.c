@@ -937,9 +937,31 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
     if (!mmio_fault_va(fault, &va))
         return 0;
     /* The APU decodes the direction from the opcode; is_write is advisory. */
-    if (va >= MMIO_APU_BASE && va < MMIO_APU_END)
-        return g_apu_state
-            && apu_hook_handle_mmio_posix(ucv, fault, va, 0);
+    if (va >= MMIO_APU_BASE && va < MMIO_APU_END) {
+        if (g_apu_state && apu_hook_handle_mmio_posix(ucv, fault, va, 0))
+            return 1;
+        /* Undecoded or unmodelled. Let the access land instead of killing the
+         * title: the real instruction re-executes with correct host flags, which
+         * an emulated substitute cannot promise. The fault that prompted this is
+         * `testl $0x18,(mem)` followed by `je` -- emulating the test without
+         * setting ZF would misbranch the lifted code, so a decoder case would be
+         * worse than doing nothing. The value read is whatever the backing store
+         * holds, so this degrades the model rather than the control flow.
+         */
+        {
+            long ps = sysconf(_SC_PAGESIZE);
+            void *pg = (void *)(fault & ~(uintptr_t)(ps - 1));
+
+            if (ps > 0 && mprotect(pg, (size_t)ps, PROT_READ | PROT_WRITE) == 0) {
+                static int ngap;
+                if (ngap++ < 5)
+                    fprintf(stderr, "[MMIO] APU gap at 0x%08X: page made "
+                            "read-write, access lands unmodelled\n", va);
+                return 1;
+            }
+        }
+        return 0;
+    }
     if (xbox_Ac97PosixFault(ucv, fault))
         return 1;
     if (xbox_OhciOwnsAddress(va))
