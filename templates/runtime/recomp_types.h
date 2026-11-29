@@ -1351,12 +1351,37 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
  * 2's static init, where the clobber demonstrably exists. It is the right tool
  * for vtable-dispatch-heavy code and the wrong one for early boot.
  */
+/* recomp_lookup_manual is documented as "called on every indirect call and every
+ * direct call", but direct calls are bound at compile time and never consulted
+ * it. A title that statically links a library we already reimplement -- XInput,
+ * for instance -- therefore kept its own copy no matter what the project
+ * supplied. Every RECOMP_ABI_CALL branch below consults this, so the mechanism
+ * is real for direct calls whichever build mode is on. recomp_manual_override_count
+ * is zero unless the project registered any, so a title with none pays one load
+ * and one branch per call. */
+extern int recomp_manual_override_count;
+extern unsigned long recomp_manual_dispatch_calls;   /* diagnostics */
+/* Spelled with the raw type rather than recomp_func_t because the typedef above
+ * is inside #ifndef RECOMP_DISPATCH_H and this is not; the two declarations are
+ * the same type either way. */
+extern void (*recomp_lookup_manual(uint32_t))(void);
+static inline int recomp_manual_dispatch(uint32_t va, void (*fallback)(void))
+{
+    void (*_m)(void);
+    (void)fallback;
+    if (!recomp_manual_override_count) return 0;
+    recomp_manual_dispatch_calls++;
+    _m = recomp_lookup_manual(va);
+    if (!_m) return 0;
+    _m();
+    return 1;
+}
 #ifdef RECOMP_ABI_CHECK
 void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                               uint32_t edi0, uint32_t esp0);
 #define RECOMP_ABI_CALL(va, fn) do { \
     uint32_t _ab = g_ebx, _as = g_esi, _ad = g_edi, _ap = g_esp; \
-    (fn)(); \
+    if (!recomp_manual_dispatch((uint32_t)(va), (fn))) (fn)(); \
     if (g_ebx != _ab || g_esi != _as || g_edi != _ad || g_esp < _ap + 4) \
         recomp_abi_violation_log((va), _ab, _as, _ad, _ap); \
 } while(0)
@@ -1365,9 +1390,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
  * keeps the counts (a project defines recomp_call_profile_hit). Diffing the counts
  * of two situations shows which functions one of them runs and the other does not. */
 void recomp_call_profile_hit(uint32_t va);
-#define RECOMP_ABI_CALL(va, fn) do { recomp_call_profile_hit(va); (fn)(); } while(0)
+#define RECOMP_ABI_CALL(va, fn) do { recomp_call_profile_hit(va); if (!recomp_manual_dispatch((uint32_t)(va), (fn))) (fn)(); } while(0)
 #else
-#define RECOMP_ABI_CALL(va, fn) (fn)()
+#define RECOMP_ABI_CALL(va, fn) do { \
+    if (!recomp_manual_dispatch((uint32_t)(va), (fn))) (fn)(); \
+} while(0)
 #endif
 
 /* A guarded arm of an indirect call. When a recorded run saw a call site

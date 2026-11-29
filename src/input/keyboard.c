@@ -20,6 +20,7 @@
 #include "input_map.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Reading this needs no lock. Each entry is written only by the window's
  * thread and read only by the game's poll, one byte at a time, and a press
@@ -183,11 +184,53 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
     out->dwPacketNumber = ++packet;
 }
 
+/* RECOMP_KEY_PRESS pulses a virtual key on a timer, so input can be driven and
+ * verified without a focused window -- a headless run, a CI job, or a recording
+ * of a menu path. It takes a VK number, optionally :hold:period in ms:
+ *
+ *   RECOMP_KEY_PRESS=0x0D              Return, 250 ms every 2 s
+ *   RECOMP_KEY_PRESS=0x0D:1000:4000    held 1 s every 4 s
+ *
+ * It writes through xbox_InputKeySet, the same writer the window uses, so the
+ * mapping layer, the deadzones and the packet counter all still apply.
+ */
+static void keyboard_injected_press(void)
+{
+    /* 0 = not looked at yet, 1 = pulsing, -1 = nothing to pulse. Written this way
+     * because the obvious sentinel-as-first-value version returns on the very
+     * first call and never arms itself.
+     */
+    static int  armed;
+    static int  vk, hold_ms, period_ms, was_down;
+    if (!armed) {
+        const char *spec = getenv("RECOMP_KEY_PRESS");
+        if (!spec || !*spec) { armed = -1; return; }
+        vk = (int)strtol(spec, NULL, 0);
+        if (vk <= 0 || vk > 255) { armed = -1; return; }
+        const char *c = strchr(spec, ':');
+        hold_ms   = c ? (int)strtol(c + 1, NULL, 10) : 250;
+        period_ms = c ? (int)strtol(c + 1, NULL, 10) : 2000;
+        if (c) { const char *c2 = strchr(c + 1, ':'); if (c2) period_ms = (int)strtol(c2 + 1, NULL, 10); }
+        if (hold_ms <= 0)   hold_ms = 250;
+        if (period_ms <= hold_ms) period_ms = hold_ms * 8;
+        armed = 1;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    long ms = (long)(ts.tv_sec % 86400) * 1000 + ts.tv_nsec / 1000000;
+    int down = (int)((ms % period_ms) < hold_ms);
+    if (down != was_down) {
+        was_down = down;
+        xbox_InputKeySet(vk, down);
+    }
+}
+
 int xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out)
 {
     const char *v = getenv("RECOMP_KEYBOARD");
     if (!v || !*v || *v == '0')
         return 0;
+    keyboard_injected_press();
     xbox_InputKeyboardState(out);
     return 1;
 }
