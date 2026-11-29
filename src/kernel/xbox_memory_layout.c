@@ -20,6 +20,7 @@
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
+#include "nv2a/nv2a_mmio_hook.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -944,6 +945,15 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
         return 1;
     if (xbox_OhciOwnsAddress(va))
         return xbox_OhciHandleMmio(ucv, va);
+    /* NV2A. The whole register aperture is mprotect(PROT_READ) so every guest
+     * write faults by design (nv2a_mmio_hook.c), and nv2a_hook_handle_mmio
+     * decodes the instruction, performs the access through the register
+     * handlers and advances the context -- but nothing called it, so an NV2A
+     * write reaching here was unattributed and fatal. is_write is advisory:
+     * decode_and_handle takes the direction from the opcode.
+     */
+    if (va >= XBOX_NV2A_BASE && va < XBOX_NV2A_BASE + XBOX_NV2A_SIZE)
+        return nv2a_hook_handle_mmio((PCONTEXT)ucv, fault, va, 1);
 #else
     (void)ucv; (void)fault;
 #endif
