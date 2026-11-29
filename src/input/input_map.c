@@ -248,9 +248,20 @@ void xbox_InputMap_KeysResolve(const InputBindings *b, const uint8_t *down, XBOX
         if (control_held(b, down, INPUT_DPAD_UP + i)) out->wButtons |= (WORD)(1u << i);
     /* Analog on the console: a key is 255, not a flag, or a title that reads
      * the value as a pressure never sees a press. INPUT_A + i is
-     * bAnalogButtons[i]. */
+     * bAnalogButtons[i].
+     *
+     * The first four also set their wButtons bit. On real hardware aButtons and
+     * wButtons overlap for exactly these buttons, which is why a title may read
+     * either, and a keyboard press has no pressure to report -- so a title that
+     * diffs wButtons, the usual XInput idiom, would otherwise never see A/B/X/Y
+     * at all. Destroy All Humans is one of those titles: it polls once a frame
+     * and ignored every injected face-button press until this was set.
+     */
     for (i = 0; i < 8; i++)
-        if (control_held(b, down, INPUT_A + i)) out->bAnalogButtons[XBOX_BUTTON_A + i] = 255;
+        if (control_held(b, down, INPUT_A + i)) {
+            out->bAnalogButtons[XBOX_BUTTON_A + i] = 255;
+            if (i < 4) out->wButtons |= (WORD)(0x1000u << i);   /* A B X Y */
+        }
     keys_stick(b->diagonal,
                control_held(b, down, INPUT_LSTICK_RIGHT), control_held(b, down, INPUT_LSTICK_LEFT),
                control_held(b, down, INPUT_LSTICK_UP), control_held(b, down, INPUT_LSTICK_DOWN),
