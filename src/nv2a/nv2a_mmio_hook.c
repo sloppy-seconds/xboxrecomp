@@ -375,6 +375,43 @@ static bool decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
         return true;
     }
 
+    /* ── group 1: OP r/m, imm (80/81/83) ──
+     * The compiler emits these for a guest read-modify-write with a small
+     * constant, e.g. `or dword [NV2A+0x1804], 4` lifts to `orl $0x4,(%rax,%rdx)`. r/m
+     * is always the destination, so this is a store. adc/sbb/cmp are left
+     * unmodelled rather than guessed at.
+     */
+    if (opcode[0] == 0x83 || opcode[0] == 0x81 || opcode[0] == 0x80) {
+        if (opcode[0] == 0x80) access_size = 1;
+        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+        unsigned digit = (opcode[1] >> 3) & 7;
+        int imm_len = (opcode[0] == 0x83 || opcode[0] == 0x80) ? 1 : 4;
+        const uint8_t *imm = opcode + 1 + modrm_len;
+        int64_t iv;
+        uint64_t mem_val = nv2a_mmio_read(nv2a, mmio_offset, access_size);
+        uint64_t result;
+
+        if (imm_len == 1)
+            iv = (int8_t)imm[0];
+        else
+            iv = (int32_t)((uint32_t)imm[0] | ((uint32_t)imm[1] << 8) |
+                           ((uint32_t)imm[2] << 16) | ((uint32_t)imm[3] << 24));
+
+        switch (digit) {
+        case 0: result = mem_val + (uint64_t)iv; break;   /* add */
+        case 1: result = mem_val | (uint64_t)iv; break;   /* or  */
+        case 4: result = mem_val & (uint64_t)iv; break;   /* and */
+        case 5: result = mem_val - (uint64_t)iv; break;   /* sub */
+        case 6: result = mem_val ^ (uint64_t)iv; break;   /* xor */
+        default: return false;                            /* adc/sbb/cmp */
+        }
+
+        nv2a_mmio_write(nv2a, mmio_offset, result, access_size);
+        ctx->Rip += prefix_len + 1 + modrm_len + imm_len;
+        g_mmio_write_count++;
+        return true;
+    }
+
     /* ── AND r/m, r (20/21) ── */
     if (opcode[0] == 0x21 || opcode[0] == 0x20) {
         if (opcode[0] == 0x20) access_size = 1;

@@ -2462,6 +2462,15 @@ static int veh_instr_is_write(const uint8_t *ip)
         return 0;
     case 0xA2: case 0xA3:                            /* mov m, a */
         return 1;
+    case 0x80: case 0x81: case 0x83:                /* group 1, r/m is dest: add/or/adc/sbb/and/xor/cmp with imm */
+        /* The /digit picks the operation, never the direction: r/m is always the
+         * destination, so a memory operand is a read-modify-write store. Only
+         * `cmp` (f5) writes nothing, and it is a load for our purposes, but it
+         * cannot reach a PROT_READ page as a fault. Missing these three made an
+         * `or dword [NV2A+0x1804], 4` report -1, so the NV2A VEH declined a
+         * write it owned and the title died.
+         */
+        return ((ip[len + 1] >> 6) & 3) == 3 ? -1 : 1;
     case 0x84: case 0x85:                            /* test  */
     case 0x38: case 0x39: case 0x3A: case 0x3B:      /* cmp   */
     case 0x3C: case 0x3D:
