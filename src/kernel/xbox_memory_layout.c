@@ -1610,6 +1610,8 @@ static void nv2a_refresh_fence_latch(volatile uint32_t *regs)
     static uint32_t last_change_ms;
     uint32_t va, sem, now;
 
+    extern uint32_t nv2a_pb_semaphore_target(void);
+
     (void)regs;
     if (cached < 0) {
         const char *e = getenv("RECOMP_FENCE_LATCH");
@@ -1618,7 +1620,9 @@ static void nv2a_refresh_fence_latch(volatile uint32_t *regs)
     }
     if (!cached)
         return;
-    va = xbox_Nv2aFenceWordVa();
+    va = nv2a_pb_semaphore_target();
+    if (!va)
+        va = xbox_Nv2aFenceWordVa();
     if (!va)
         return;
     sem = *(volatile uint32_t *)((char *)xbox_GetMemoryOffset() + va);

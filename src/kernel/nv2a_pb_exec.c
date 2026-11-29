@@ -386,6 +386,13 @@ static float reg_f(uint32_t method)
 static uint32_t s_sem_va;
 void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
 
+/* What the executor was told to treat as the title's fence word. A project
+ * publishes it with nv2a_pb_set_semaphore_target(); a project that instead
+ * registers a fence mirror leaves this 0 and is served by
+ * xbox_Nv2aFenceWordVa(). Both routes exist, so a consumer that wants "the
+ * fence word, whichever way this project named it" has to try both. */
+uint32_t nv2a_pb_semaphore_target(void) { return s_sem_va; }
+
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
  * them in. */
