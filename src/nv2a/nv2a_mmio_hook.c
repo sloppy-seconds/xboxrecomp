@@ -573,6 +573,19 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
                 fprintf(stderr, "[NV2A] PFIFO DMA_PUT/GET page left writable "
                         "(ack thread reads it from RAM)\n");
         }
+        /* Destroy All Humans: the PGRAPH page comes up writable, so tile-register
+         * writes land in the backing store unseen and the driver's poll for a cleared
+         * tile register can never complete. Re-assert read-only so those writes trap
+         * and reach the handler like every other NV2A register. */
+        {
+            void *pgraph =
+                (void *)((uintptr_t)NV2A_MMIO_BASE + 0x400000u + g_mem_offset);
+            if (mprotect(pgraph, 0x1000, PROT_READ) != 0)
+                fprintf(stderr, "[NV2A] PGRAPH page still writable; tile polls "
+                        "will never complete\n");
+            else
+                fprintf(stderr, "[NV2A] PGRAPH page write-trapped\n");
+        }
         AddVectoredExceptionHandler(1, nv2a_posix_veh);
         {
             const char *t = getenv("RECOMP_NV2A_TRACE");
