@@ -215,6 +215,7 @@ static void keyboard_injected_press(void)
         if (period_ms <= hold_ms) period_ms = hold_ms * 8;
         armed = 1;
     }
+    if (armed < 0) return;   /* nothing to pulse; period_ms is still zero */
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     long ms = (long)(ts.tv_sec % 86400) * 1000 + ts.tv_nsec / 1000000;
