@@ -1478,12 +1478,15 @@ static void framebuffer_probe_tick(void)
  * and a level load, thousands of kickoffs long, looked frozen. Clearing them
  * from inside the walk answers the kickoff within a few hundred commands,
  * without a thread of its own spinning on a host core. */
+static void nv2a_refresh_fence_latch(volatile uint32_t *regs);
+
 static void nv2a_ack_busy_bits(int flip_held)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
 
     if (!regs)
         return;
+    nv2a_refresh_fence_latch(regs);
     for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
@@ -1556,6 +1559,68 @@ int xbox_Nv2aRegCommitWrite(uint32_t offset, uint32_t value)
 #endif
     *r = value;
     return *r == value;
+}
+
+/* Commit the page once, then store directly.
+ *
+ * CommitWrite mmaps the page on every call, and MAP_ANONYMOUS means that
+ * zeroes every other register sharing the page. Correct for a latch written
+ * once a kick; fatal for one refreshed inside the walk, where it would run
+ * thousands of times a second and wipe the register file around it. Nothing
+ * unmaps the page afterwards, so committing once and storing directly from
+ * then on is the same write with the collateral removed. */
+int xbox_Nv2aRegWrite(uint32_t offset, uint32_t value)
+{
+    static uint32_t committed = 0xFFFFFFFFu;
+    volatile uint32_t *r = xbox_Nv2aRegPtr(offset);
+
+    if (!r)
+        return 0;
+    if (offset != committed) {
+        if (!xbox_Nv2aRegCommitWrite(offset, value))
+            return 0;
+        committed = offset;
+        return 1;
+    }
+    *r = value;
+    return *r == value;
+}
+
+/* RECOMP_FENCE_LATCH=progress: keep the PGRAPH 0x400B10 latch equal to the
+ * fence word shifted the way D3D shifts it.
+ *
+ * D3D's "how far behind" wait spins on ((sem << 2) ^ latch) & 0x7C. The latch
+ * is only ever written by the 0x0310 kick marker and the 0x1D70 release, so a
+ * title whose fence word moves without a matching marker spins until one
+ * arrives -- and if the release it is waiting for sits in a pushbuffer it has
+ * not submitted yet, nothing ever will.
+ *
+ * Deriving the latch from the fence word makes the wait report what the
+ * executor is actually doing rather than what the last marker said: the walk
+ * publishes DMA_GET per command and it tracks DMA_PUT exactly, so "caught up"
+ * is true, not a shortcut. It also cannot go wrong when the fence word is
+ * stuck, because it tracks whatever the word holds.
+ *
+ * Off unless asked for: a title that genuinely runs ahead of the GPU would
+ * stop throttling, and a runtime that lags would be told it is not. */
+static void nv2a_refresh_fence_latch(volatile uint32_t *regs)
+{
+    static int cached = -1;
+    uint32_t va;
+    uint32_t sem;
+
+    (void)regs;
+    if (cached < 0) {
+        const char *e = getenv("RECOMP_FENCE_LATCH");
+        cached = (e && strcmp(e, "progress") == 0) ? 1 : 0;
+    }
+    if (!cached)
+        return;
+    va = xbox_Nv2aFenceWordVa();
+    if (!va)
+        return;
+    sem = *(volatile uint32_t *)((char *)xbox_GetMemoryOffset() + va);
+    xbox_Nv2aRegWrite(0x400B10, sem << 2);
 }
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
