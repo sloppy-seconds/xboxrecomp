@@ -2200,13 +2200,27 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
     o->v = v->tex[0][1] * sv;
 }
 
+/* Copy one decoded texture stage into the back-end's plain description. */
+static void fill_nv2a_texture(Nv2aTexture *t, const Texture *src)
+{
+    t->offset = src->offset;
+    t->width  = src->width;
+    t->height = src->height;
+    t->pitch  = src->pitch;
+    t->color  = src->color;
+    t->addr_u = src->addr_u;
+    t->addr_v = src->addr_v;
+    t->levels = src->pitch ? 1 : src->levels;
+    t->filter = src->filter;
+}
+
 /* `textured`: the batch carried texture coordinates, so the bound texture is
  * part of it. */
 static void backend_flush(int textured)
 {
     Nv2aSurface surf;
     Nv2aRenderState rs;
-    Nv2aTexture tex;
+    Nv2aTexture tex[4];
     Nv2aBatch batch;
 
     if (!s_bcount)
@@ -2216,18 +2230,21 @@ static void backend_flush(int textured)
     batch.vertices = s_bverts;
     batch.count = s_bcount;
     batch.texture = NULL;
+    batch.texture1 = batch.texture2 = batch.texture3 = NULL;
     batch.state = &rs;
-    if (textured && s_gpu.texs[0].valid) {
-        tex.offset = s_gpu.texs[0].offset;
-        tex.width  = s_gpu.texs[0].width;
-        tex.height = s_gpu.texs[0].height;
-        tex.pitch  = s_gpu.texs[0].pitch;
-        tex.color  = s_gpu.texs[0].color;
-        tex.addr_u = s_gpu.texs[0].addr_u;
-        tex.addr_v = s_gpu.texs[0].addr_v;
-        tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
-        tex.filter = s_gpu.texs[0].filter;
-        batch.texture = &tex;
+    if (textured) {
+        const Nv2aTexture *stage[4] = { NULL, NULL, NULL, NULL };
+        int i;
+        for (i = 0; i < 4; i++) {
+            if (!s_gpu.texs[i].valid)
+                continue;
+            fill_nv2a_texture(&tex[i], &s_gpu.texs[i]);
+            stage[i] = &tex[i];
+        }
+        batch.texture  = stage[0];
+        batch.texture1 = stage[1];
+        batch.texture2 = stage[2];
+        batch.texture3 = stage[3];
     }
     s_backend->draw(&surf, &batch);
     s_gpu.tris_drawn += s_bcount / 3;

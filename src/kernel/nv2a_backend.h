@@ -86,6 +86,13 @@ typedef struct {
     const Nv2aVertex  *vertices;    /* triangle list: count is a multiple of 3 */
     uint32_t           count;
     const Nv2aTexture *texture;     /* NULL: untextured */
+    /* Texture stages 1-3 as the title programmed them, NULL where a stage is
+     * unused. NV2A lets a pass read up to four textures and combine them; a
+     * back end that only samples stage 0 loses the passes that modulate one
+     * map with another (detail and lightmaps are the usual ones). Stage 0 is
+     * `texture` above, so a back end can ignore these and still be correct
+     * for single-texture passes. */
+    const Nv2aTexture *texture1, *texture2, *texture3;
     const Nv2aRenderState *state;
 } Nv2aBatch;
 
