@@ -2163,9 +2163,21 @@ static void bridge_NtSetEvent(void)
         /* Which producer releases which event, and when. Paired with the wait
          * lines this shows whether a long wait ends because the work finished
          * or because something unrelated released it. */
-        fprintf(stderr, "  [WAIT] NtSetEvent handle=0x%08X esp=0x%08X tid=%lu\n",
+        fprintf(stderr, "  [WAIT] NtSetEvent handle=0x%08X esp=0x%08X "
+                "ret=0x%08X tid=%lu\n",
                 (unsigned)(uintptr_t)handle, (unsigned)g_esp,
+                (unsigned)STACK_ARG(-1),
                 (unsigned long)GetCurrentThreadId());
+        /* The wrapper that calls SetEvent is a leaf with no frame pointer, so
+         * the real caller is only findable by scanning the stack for return
+         * addresses. Twelve words is enough to reach two or three frames. */
+        {
+            int k;
+            fprintf(stderr, "  [STACK]");
+            for (k = 0; k < 12; k++)
+                fprintf(stderr, " %08X", (unsigned)BRIDGE_MEM32(g_esp + k * 4));
+            fprintf(stderr, "\n");
+        }
         fflush(stderr);
     }
     g_eax = (uint32_t)xbox_NtSetEvent(handle, XBOX_TO_NATIVE(prev));
