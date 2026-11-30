@@ -28,7 +28,7 @@
  * Merging is also the better rule. A real pad keeps working -- its
  * buttons are already in pState and the keyboard only adds to them --
  * and there is no special case left to get wrong. */
-static void keyboard_merge(XBOX_INPUT_STATE *pState)
+void keyboard_merge(XBOX_INPUT_STATE *pState)
 {
     XBOX_INPUT_STATE kb;
     int i;
@@ -172,6 +172,7 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 
 /* ======================================================================== */
 #else /* !_WIN32 */
+#if !defined(RECOMP_INPUT_SDL3)
 /* ====================  SDL2 GameController backend  ===================== */
 /* ======================================================================== */
 
@@ -408,4 +409,5 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     return ERROR_SUCCESS;
 }
 
+#endif /* RECOMP_INPUT_SDL3: the SDL3 backend is xinput_sdl3.c */
 #endif /* _WIN32 */

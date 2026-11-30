@@ -135,6 +135,11 @@ typedef struct xbox_key_row {
 extern const xbox_key_row xbox_key_map[];
 extern const size_t       xbox_key_map_count;
 
+/* Fold the keyboard's state into a pad state, so a title that only ever looks
+ * at the pad still sees the keys. Defined in xinput_device.c and shared with
+ * whichever host gamepad backend is compiled (SDL2 or SDL3). */
+void keyboard_merge(XBOX_INPUT_STATE *pState);
+
 #ifdef __cplusplus
 }
 #endif
