@@ -237,13 +237,36 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObject(
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
+/* RECOMP_WAIT_CAP_MS=<ms>: bound infinite waits.
+ *
+ * A title's fence wait blocks until the GPU catches up. When the emulation
+ * rasterises in software the semaphore can sit thousands of fences behind, and an
+ * unbounded wait then costs seconds per frame and freezes the title's own input
+ * loop -- Destroy All Humans reaches fence 3511 while the semaphore is at 37, so
+ * every D3D_BlockOnTime burns seconds and the menu never sees a keypress.
+ * The D3D8 notes say a fence wait is meant to be bounded (250 ms) rather than
+ * left open-ended; this applies that bound to every wait so a title can be
+ * tested without replacing each wait site individually. Off unless set. */
+static DWORD xbox_wait_cap_ms(DWORD ms)
+{
+    static int cap = -1;
+
+    if (cap < 0) {
+        const char *e = getenv("RECOMP_WAIT_CAP_MS");
+        cap = e ? atoi(e) : 0;
+    }
+    if (cap > 0 && (ms == INFINITE || ms > (DWORD)cap))
+        return (DWORD)cap;
+    return ms;
+}
+
 NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
     HANDLE Handle,
     KPROCESSOR_MODE WaitMode,
     BOOLEAN Alertable,
     PLARGE_INTEGER Timeout)
 {
-    DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+    DWORD ms = xbox_wait_cap_ms(xbox_nt_timeout_to_ms(Timeout));
     DWORD result;
 
     /*
@@ -300,7 +323,7 @@ NTSTATUS __stdcall xbox_KeWaitForSingleObject(
      * on Win32 for a handle that is not one, and what BlockOnTime-style loops
      * are written against. It must not be dereferenced to find that out. */
     HANDLE hObject = (HANDLE)Object;
-    DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+    DWORD ms = xbox_wait_cap_ms(xbox_nt_timeout_to_ms(Timeout));
     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
     DWORD result = WaitForSingleObjectEx(hObject, ms, Alertable);
     if (wait_log_on())
