@@ -2237,6 +2237,10 @@ static void backend_flush(int textured)
     batch.texture = NULL;
     batch.texture1 = batch.texture2 = batch.texture3 = NULL;
     batch.state = &rs;
+    /* The combiner as it stands at the batch boundary. The CPU path evaluates it
+     * per pixel against the same live state, so this is the same answer the
+     * rasteriser would have used for the batch. */
+    batch.rc = &s_gpu.rc;
     if (textured) {
         const Nv2aTexture *stage[4] = { NULL, NULL, NULL, NULL };
         int i;

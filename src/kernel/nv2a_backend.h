@@ -28,6 +28,7 @@
 #define NV2A_BACKEND_H
 
 #include <stdint.h>
+#include "nv2a_combiner.h"
 
 /* The colour surface being drawn into, in real (anti-aliased) pixels.
  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
@@ -93,6 +94,16 @@ typedef struct {
      * `texture` above, so a back end can ignore these and still be correct
      * for single-texture passes. */
     const Nv2aTexture *texture1, *texture2, *texture3;
+    /* The register combiner in force for the batch.
+     *
+     * Stages 1-3 above are useless on their own: NV2A does not combine texture
+     * stages with a fixed rule, it runs the program the title wrote into the
+     * ICW/OCW registers, and a back end that guesses (modulate, max) gets a
+     * wrong picture -- measured on DAH's title screen, product gives black and
+     * max gives static, while stage 0 alone gives a recognisable scene. This is
+     * the missing half the header comment asked for: extend the batch rather
+     * than add callbacks. NULL when the backend has no combiner to offer. */
+    const Nv2aCombiner *rc;
     const Nv2aRenderState *state;
 } Nv2aBatch;
 
