@@ -3601,6 +3601,38 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 fprintf(stderr, "  AC97: codec reported ready at 0x%08X"
                                 " (DirectSound will initialise)\n",
                         XBOX_MCPX_BASE + MCPX_AC97_CODEC_STATUS);
+                /* One page of the VP window carries almost all of a title's
+                 * audio register traffic. In a 115 s run of Destroy All
+                 * Humans!, 543,804 of 558,000 MCPX faults -- about 1,650 a
+                 * second -- are reads of six addresses inside 0xFE820000.
+                 * mcpx_apu_vp_read() answers every one of them with a
+                 * constant: 0x80 for NV1BA0_PIO_FREE ("queue empty", offset
+                 * 0x10) and 0 for everything else. So each of those faults is
+                 * a very expensive way to return a literal.
+                 *
+                 * Make the page readable RAM holding those constants and the
+                 * reads stop faulting. Writes still fault, so every register
+                 * with a side effect still reaches fe_method(). This is
+                 * NV2A_IDLE[] aimed the other way: there a thread publishes a
+                 * bit that has to read set; here the value never changes, so
+                 * the page can simply hold it. */
+                {
+                    enum { APU_RO_OFF  = 0x00020000,
+                           APU_RO_SIZE = 0x1000,
+                           APU_PIO_FREE = 0x10 /* NV1BA0_PIO_FREE */ };
+                    char  *ro  = (char *)g_mcpx_memory + APU_RO_OFF;
+                    DWORD  old2;
+
+                    if (VirtualProtect(ro, APU_RO_SIZE, PAGE_READWRITE,
+                                       &old2)) {
+                        *(volatile uint32_t *)(ro + APU_PIO_FREE) = 0x80;
+                        VirtualProtect(ro, APU_RO_SIZE, PAGE_READONLY, &old2);
+                        fprintf(stderr, "  APU: VP page 0x%08X is readable"
+                                        " RAM (polled reads answered without"
+                                        " faulting)\n",
+                                XBOX_MCPX_BASE + APU_RO_OFF);
+                    }
+                }
             }
             fprintf(stderr, "  MCPX device aperture: %u MB at Xbox VA "
                     "0x%08X (APU/AC97/USB/NIC, zeroed)\n",
