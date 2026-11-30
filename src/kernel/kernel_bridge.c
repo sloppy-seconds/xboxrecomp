@@ -2163,8 +2163,9 @@ static void bridge_NtSetEvent(void)
         /* Which producer releases which event, and when. Paired with the wait
          * lines this shows whether a long wait ends because the work finished
          * or because something unrelated released it. */
-        fprintf(stderr, "  [WAIT] NtSetEvent handle=0x%08X esp=0x%08X\n",
-                (unsigned)(uintptr_t)handle, (unsigned)g_esp);
+        fprintf(stderr, "  [WAIT] NtSetEvent handle=0x%08X esp=0x%08X tid=%lu\n",
+                (unsigned)(uintptr_t)handle, (unsigned)g_esp,
+                (unsigned long)GetCurrentThreadId());
         fflush(stderr);
     }
     g_eax = (uint32_t)xbox_NtSetEvent(handle, XBOX_TO_NATIVE(prev));
@@ -2207,11 +2208,40 @@ static void bridge_NtWaitForSingleObjectEx(void)
         fflush(stderr);
     }
 
+    /* RECOMP_WAIT_LOG: pair the start and the end of every *blocking* wait.
+     * The finite-timeout waits are the title's own poll loops and run to tens
+     * of millions, so they stay out of this; an infinite wait is a handoff, and
+     * a handoff that starts and never ends is the thing worth seeing. The
+     * existing [WAIT] completion line drops successful waits under 500 ms, so
+     * without a start line here a fast rendezvous leaves no trace at all. */
+    static int wl = -1;
+    if (wl < 0) {
+        const char *e = getenv("RECOMP_WAIT_LOG");
+        wl = (e && *e && strcmp(e, "0") != 0);
+    }
+    int log_inf = wl && !timeout_ptr;
+    unsigned long long t0 = log_inf ? (unsigned long long)GetTickCount64() : 0;
+    if (log_inf) {
+        fprintf(stderr, "  [WAIT] START tid=%lu token=0x%08X handle=%p\n",
+                (unsigned long)GetCurrentThreadId(), (unsigned)STACK_ARG(0),
+                (void *)handle);
+        fflush(stderr);
+    }
+
     if (bridge_run_io_apcs(alertable, wait_mode))
         return;
     g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
         handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
         XBOX_TO_NATIVE(timeout_ptr));
+
+    if (log_inf) {
+        fprintf(stderr, "  [WAIT] END   tid=%lu token=0x%08X handle=%p "
+                "result=0x%08X waited=%llu ms\n",
+                (unsigned long)GetCurrentThreadId(), (unsigned)STACK_ARG(0),
+                (void *)handle, (unsigned)g_eax,
+                (unsigned long long)GetTickCount64() - t0);
+        fflush(stderr);
+    }
 }
 
 /* ── MmQueryAddressProtect (ordinal 179) ─────────────────── */
@@ -4100,6 +4130,23 @@ static uint32_t bridge_handle_token_ex(HANDLE h, int fresh)
         if (s_handle_table[i] == NULL) {
             s_handle_table[i] = h;
             handle_unlock();
+            /* RECOMP_WAIT_LOG: which guest token names which native object,
+             * and which thread made it. Waits and signals both print the
+             * resolved native handle, so without this line two distinct guest
+             * objects landing on one native handle are invisible. */
+            {
+                static int hl = -1;
+                if (hl < 0) {
+                    const char *e = getenv("RECOMP_WAIT_LOG");
+                    hl = (e && *e && strcmp(e, "0") != 0);
+                }
+                if (hl) {
+                    fprintf(stderr, "  [HANDLE] token=0x%08X native=%p tid=%lu\n",
+                            (unsigned)(BRIDGE_HANDLE_TAG | (uint32_t)i), (void *)h,
+                            (unsigned long)GetCurrentThreadId());
+                    fflush(stderr);
+                }
+            }
             return BRIDGE_HANDLE_TAG | (uint32_t)i;
         }
     handle_unlock();
