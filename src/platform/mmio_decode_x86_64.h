@@ -98,6 +98,57 @@ static inline uint64_t mmio_x86_size_mask(int size)
     return size >= 8 ? ~0ULL : (1ULL << (size * 8)) - 1;
 }
 
+/* The ALU operations, numbered as the reg field of group 1 (80/81/83) and as
+ * bits 5:3 of the classic two-operand opcodes. TEST has no slot of its own. */
+enum { MMIO_X86_ALU_ADD = 0, MMIO_X86_ALU_OR = 1, MMIO_X86_ALU_AND = 4,
+       MMIO_X86_ALU_SUB = 5, MMIO_X86_ALU_XOR = 6, MMIO_X86_ALU_CMP = 7,
+       MMIO_X86_ALU_TEST = 8 };
+
+/* a OP b at the given width, setting the flags a following jcc reads: ZF, SF,
+ * CF and OF. PF and AF are left alone; nothing branches on them after a
+ * register read. The logical operations clear CF and OF, as the hardware does.
+ *
+ * This is the same arithmetic the Windows decoder in mmio_decode.h applies.
+ * It lives here too because the POSIX decoder was MOV-only, and an undecoded
+ * access does not merely fail to emulate: the fault handler makes the whole
+ * page read-write so the title survives, which silently disarms every register
+ * sharing that page. DirectSound's poll of NV_PAPU_SECTL (`testl $0x18,(mem)')
+ * hit exactly that, and the APU stopped seeing its own SSL and SECTL writes. */
+static inline uint64_t mmio_x86_alu(mmio_ctx_t *uc, int op, uint64_t a,
+                                    uint64_t b, int size)
+{
+    uint64_t m = mmio_x86_size_mask(size), sign = 1ULL << (size * 8 - 1), r;
+    greg_t f;
+    int cf = 0, of = 0;
+
+    a &= m;
+    b &= m;
+    switch (op) {
+    case MMIO_X86_ALU_ADD:
+        r  = (a + b) & m;
+        cf = r < a;
+        of = ((~(a ^ b) & (a ^ r)) & sign) != 0;
+        break;
+    case MMIO_X86_ALU_SUB: case MMIO_X86_ALU_CMP:
+        r  = (a - b) & m;
+        cf = a < b;
+        of = (((a ^ b) & (a ^ r)) & sign) != 0;
+        break;
+    case MMIO_X86_ALU_OR:  r = a | b; break;
+    case MMIO_X86_ALU_XOR: r = a ^ b; break;
+    default:               r = a & b; break;            /* AND, TEST */
+    }
+
+    f = uc->uc_mcontext.gregs[REG_EFL];
+    f &= ~(greg_t)(0x0001u | 0x0040u | 0x0080u | 0x0800u);
+    if (cf)       f |= 0x0001u;                        /* CF */
+    if (r == 0)   f |= 0x0040u;                        /* ZF */
+    if (r & sign) f |= 0x0080u;                        /* SF */
+    if (of)       f |= 0x0800u;                        /* OF */
+    uc->uc_mcontext.gregs[REG_EFL] = f;
+    return r;
+}
+
 /* Read a general register at an operand width. Without a REX prefix, byte
  * registers 4-7 are AH, CH, DH and BH -- bits 15:8 of registers 0-3. */
 static inline uint64_t mmio_x86_read_operand_reg(mmio_ctx_t *uc, int reg,
@@ -286,6 +337,38 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
     op = ip + prefix;
     size = rex_w ? 8 : (has66 ? 2 : 4);
 
+    /* Two-operand ALU with a memory operand: 00-03 ADD, 08-0B OR, 20-23 AND,
+     * 28-2B SUB, 30-33 XOR, 38-3B CMP. Bit 0 clear is the byte form; bit 1 set
+     * makes the register the destination. ADC/SBB (10-1B) are not decoded.
+     * A compiler folds `x += REG` into one of these, so a read-modify-write of
+     * a device register arrives here rather than as a separate load and store. */
+    if (op[0] < 0x40 && (op[0] & 7) < 4) {
+        int alu = op[0] >> 3;
+
+        if (alu == 2 || alu == 3)                      /* ADC, SBB */
+            return 0;
+        if (!(op[0] & 1))
+            size = 1;
+        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b, &mod, &reg, &rm, &rip_rel);
+        if (mod == 3)
+            return 0;                                  /* no memory operand */
+        if (op[0] & 2) {                               /* op reg, r/m */
+            v = mmio_x86_alu(uc, alu,
+                             mmio_x86_read_operand_reg(uc, reg, size, has_rex),
+                             rd(dev, off, size), size);
+            if (alu != MMIO_X86_ALU_CMP)
+                mmio_x86_write_operand_reg(uc, reg, v, size, has_rex);
+        } else {                                       /* op r/m, reg */
+            v = mmio_x86_alu(uc, alu, rd(dev, off, size),
+                             mmio_x86_read_operand_reg(uc, reg, size, has_rex),
+                             size);
+            if (alu != MMIO_X86_ALU_CMP)
+                wr(dev, off, v, size);
+        }
+        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
+        return 1;
+    }
+
     switch (op[0]) {
     case 0x88:                                  /* MOV r/m8, r8   (store) */
     case 0x89: {                                /* MOV r/m, r     (store) */
@@ -347,6 +430,58 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
         MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
         return 1;
     }
+
+    case 0x84: case 0x85:                             /* TEST r/m, r        */
+        if (op[0] == 0x84)
+            size = 1;
+        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b, &mod, &reg, &rm, &rip_rel);
+        if (mod == 3)
+            return 0;
+        mmio_x86_alu(uc, MMIO_X86_ALU_TEST, rd(dev, off, size),
+                     mmio_x86_read_operand_reg(uc, reg, size, has_rex), size);
+        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
+        return 1;
+
+    case 0x80: case 0x81: case 0x83:                  /* group 1 r/m, imm   */
+    {
+        int alu = (op[1] >> 3) & 7;
+
+        if (alu == 2 || alu == 3)                      /* ADC, SBB */
+            return 0;
+        if (op[0] == 0x80)
+            size = 1;
+        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b, &mod, &reg, &rm, &rip_rel);
+        if (mod == 3)
+            return 0;
+        if (op[0] == 0x83) {                           /* imm8, sign-extended */
+            imm  = (uint64_t)(int64_t)(int8_t)op[1 + mlen];
+            ilen = 1;
+        } else {
+            imm = mmio_x86_imm(op + 1 + mlen, size, &ilen);
+        }
+        v = mmio_x86_alu(uc, alu, rd(dev, off, size), imm, size);
+        if (alu != MMIO_X86_ALU_CMP)
+            wr(dev, off, v, size);
+        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
+        return 1;
+    }
+
+    case 0xF6: case 0xF7:                             /* TEST r/m, imm      */
+        if (((op[1] >> 3) & 7) > 1)                    /* /1 aliases /0    */
+            return 0;
+        if (op[0] == 0xF6)
+            size = 1;
+        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b, &mod, &reg, &rm, &rip_rel);
+        if (mod == 3)
+            return 0;
+        imm = mmio_x86_imm(op + 1 + mlen, size, &ilen);
+        /* The instruction that disarmed the APU page: `testl $0x18,(mem)' on
+         * NV_PAPU_SECTL, where 0x18 is XCNTMODE. TEST's flags are fully
+         * determined by the value read, so unlike the general case in the gap
+         * comment there is nothing to guess here. */
+        mmio_x86_alu(uc, MMIO_X86_ALU_TEST, rd(dev, off, size), imm, size);
+        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
+        return 1;
 
     case 0x0F:
         if (op[1] == 0xB6 || op[1] == 0xB7    /* MOVZX r, r/m8|16 */
