@@ -1905,7 +1905,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                + g_memory_offset) = GetTickCount();
 
-        Sleep(0);  /* yield; the waiter is spinning on another core */
+        /* A real sleep, not a yield. This loop ended in Sleep(0) -- sched_yield
+         * -- which on a host with other runnable threads pins a whole core at
+         * 100%: measured on Destroy All Humans, this thread and the rasteriser
+         * each held a core, and the rasteriser is the thing the title is waiting
+         * on. A polled handshake bit is read millions of times a second, so a
+         * millisecond of latency here is invisible to the title and frees a core
+         * for the work that actually has to finish. */
+        Sleep(1);
     }
     return 0;
 }
