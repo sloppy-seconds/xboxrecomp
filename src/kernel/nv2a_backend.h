@@ -101,6 +101,20 @@ typedef struct {
      * zstencil: SET_ZSTENCIL_CLEAR_VALUE (depth in the top 24 bits for Z24S8). */
     void (*clear)(const Nv2aSurface *s, const Nv2aRenderState *rs,
                   uint32_t flags, uint32_t argb, uint32_t zstencil);
+    /* Whether this back end will take the batch now being built. The executor
+     * asks once per batch and, on a zero, rasterises it on the CPU exactly as
+     * it would with no back end at all.
+     *
+     * A query rather than a return value from draw(), because the CPU path here
+     * rasterises per triangle: by the time a batch is assembled the data the
+     * CPU rasteriser needs is gone, so refusing after the fact cannot be
+     * undone. Deciding up front keeps the fallback free.
+     *
+     * NULL means "always", which is how a back end behaves if it wants
+     * everything. This is what lets a GPU back end be built up a state
+     * combination at a time without ever losing the picture. */
+    int (*accepts)(const Nv2aSurface *s, const Nv2aRenderState *rs,
+                   const Nv2aTexture *tex);
     void (*draw)(const Nv2aSurface *s, const Nv2aBatch *b);
     void (*flip)(void);
 } Nv2aBackend;

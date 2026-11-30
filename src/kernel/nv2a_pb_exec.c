@@ -2172,6 +2172,8 @@ static int s_xf_no_tex;
 #define NV_BACKEND_MAX_VERTS (NV_MAX_INDICES * 3)
 static Nv2aVertex *s_bverts;     /* about 5.5 MB: allocated by the first vertex */
 static uint32_t   s_bcount;
+/* Cached answer to "will the back end take this batch", -1 until asked. */
+static int        s_backend_batch_ok = -1;
 
 static Nv2aVertex *backend_slot(void)
 {
@@ -2225,6 +2227,9 @@ static void backend_flush(int textured)
 
     if (!s_bcount)
         return;
+    { static int once3 = 0;
+      if (!once3) { once3 = 1;
+          fprintf(stderr, "[PB] backend_flush #1 textured=%d\n", textured); } }
     current_surface(&surf);
     current_render_state(&rs);
     batch.vertices = s_bverts;
@@ -2249,7 +2254,35 @@ static void backend_flush(int textured)
     s_backend->draw(&surf, &batch);
     s_gpu.tris_drawn += s_bcount / 3;
     s_bcount = 0;
+    s_backend_batch_ok = -1;    /* the next batch is a new question */
     note_drawn();
+}
+
+/* Whether the back end will take the batch being built. Cached for the batch:
+ * the state it depends on changes between batches, not between triangles, and
+ * asking per triangle would rebuild the surface and state structs millions of
+ * times a second. A zero sends the batch to the CPU rasteriser, unchanged from
+ * the no-back-end path, which is what makes a GPU back end buildable a state
+ * combination at a time instead of all at once. */
+static int backend_wants_batch(int textured)
+{
+    Nv2aSurface surf;
+    Nv2aRenderState rs;
+    Nv2aTexture tex;
+
+    if (!s_backend->accepts)
+        return 1;                       /* the back end has no opinion */
+    if (s_backend_batch_ok >= 0)
+        return s_backend_batch_ok;
+    current_surface(&surf);
+    current_render_state(&rs);
+    if (textured >= 0 && textured && s_gpu.texs[0].valid) {
+        fill_nv2a_texture(&tex, &s_gpu.texs[0]);
+        s_backend_batch_ok = s_backend->accepts(&surf, &rs, &tex);
+    } else {
+        s_backend_batch_ok = s_backend->accepts(&surf, &rs, NULL);
+    }
+    return s_backend_batch_ok;
 }
 
 /* One triangle by vertex index: gather position and, if the batch has one,
@@ -2275,7 +2308,9 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
             && fetch_texcoord(i1, uv[1])
             && fetch_texcoord(i2, uv[2]);
 
-    if (backend_draws()) {                 /* a back end rasterises */
+    if (backend_draws() && backend_wants_batch(textured)) {   /* a back end rasterises */
+        static int once1 = 0;
+        if (!once1) { once1 = 1; fprintf(stderr, "[PB] site1 (vertex-array triangle) reached\n"); }
         Nv2aVertex *o = backend_slot();
         const uint32_t ix[3] = { i0, i1, i2 };
         int k;
@@ -3106,7 +3141,9 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
         s_gpu.xf_degenerate++;
         return;
     }
-    if (backend_draws()) {                     /* a back end rasterises */
+    if (backend_draws() && backend_wants_batch(s_gpu.texs[0].valid && !s_xf_no_tex)) {
+        static int once2 = 0;
+        if (!once2) { once2 = 1; fprintf(stderr, "[PB] site2 (xf triangle) reached\n"); }
         Nv2aVertex *o = backend_slot();
         if (o) {
             backend_from_xf(va, &o[0]);
