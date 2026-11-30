@@ -2153,6 +2153,20 @@ static void bridge_NtSetEvent(void)
 {
     HANDLE   handle = bridge_resolve_handle(STACK_ARG(0));
     uint32_t prev   = STACK_ARG(1);
+    static int wl = -1;
+
+    if (wl < 0) {
+        const char *e = getenv("RECOMP_WAIT_LOG");
+        wl = (e && *e && strcmp(e, "0") != 0);
+    }
+    if (wl) {
+        /* Which producer releases which event, and when. Paired with the wait
+         * lines this shows whether a long wait ends because the work finished
+         * or because something unrelated released it. */
+        fprintf(stderr, "  [WAIT] NtSetEvent handle=0x%08X esp=0x%08X\n",
+                (unsigned)(uintptr_t)handle, (unsigned)g_esp);
+        fflush(stderr);
+    }
     g_eax = (uint32_t)xbox_NtSetEvent(handle, XBOX_TO_NATIVE(prev));
 }
 
