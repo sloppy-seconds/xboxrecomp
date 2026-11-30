@@ -185,6 +185,14 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
 /* Store a register into the aperture, committing its page first. Returns 1 only
  * if the value is readable back afterwards. */
 int xbox_Nv2aRegCommitWrite(uint32_t offset, uint32_t value);
+/* Commit once, then store directly. Unlike xbox_Nv2aRegCommitWrite this never re-maps the
+ * page, so it neither zeroes neighbouring registers nor removes a write trap. Use this on
+ * hot paths and on any page that shares registers a title polls. */
+int xbox_Nv2aRegWrite(uint32_t offset, uint32_t value);
+/* Store through /proc/self/mem so the register page never becomes writable. Use this
+ * for registers sharing a page with ones the title polls: committing the page to write
+ * one un-traps the other. Returns 0 if the write did not land. */
+int xbox_Nv2aRegWriteOpaque(uint32_t offset, uint32_t value);
 /* Registered counters the title turned out to move itself (its vblank DPC),
  * which the toolkit has stopped bumping; for the [GPU] report. */
 uint32_t xbox_Nv2aFrameCountersOwned(void);

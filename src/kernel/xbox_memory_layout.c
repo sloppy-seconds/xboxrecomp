@@ -1608,6 +1608,37 @@ int xbox_Nv2aRegWrite(uint32_t offset, uint32_t value)
     return *r == value;
 }
 
+/* Write an NV2A register without ever making its page writable.
+ *
+ * xbox_Nv2aRegWrite is the right tool when the page may be opened: it commits once
+ * and stores directly. But committing a page means mapping it read-write, and a
+ * register page is shared -- Destroy All Humans has the PFIFO release latch at
+ * 0x400B10 and the tile-begin word the driver polls at 0x400900 in the same 4 KB.
+ * Opening that page to release a fence also un-traps the tile write, so the kick
+ * lands in RAM, nothing clears it, and D3D_SetTileNoWait spins on its own
+ * read-back forever.
+ *
+ * Going through /proc/self/mem is the same store the kernel applies for the AC'97
+ * channel registers for the same reason: the page stays read-only permanently,
+ * every guest store to it traps and reaches the handler, and the value the model
+ * needs still lands. Returns 0 if the write did not land, so callers can fall back
+ * to the register model. */
+int xbox_Nv2aRegWriteOpaque(uint32_t offset, uint32_t value)
+{
+    static int memfd = -1;
+    volatile uint32_t *r = xbox_Nv2aRegPtr(offset);
+
+    if (!r)
+        return 0;
+    if (memfd < 0)
+        memfd = open("/proc/self/mem", O_WRONLY | O_CLOEXEC);
+    if (memfd < 0)
+        return 0;
+    if (pwrite(memfd, &value, 4, (off_t)(uintptr_t)r) != 4)
+        return 0;
+    return 1;
+}
+
 /* RECOMP_FENCE_LATCH=progress: keep the PGRAPH 0x400B10 latch equal to the
  * fence word shifted the way D3D shifts it.
  *

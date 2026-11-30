@@ -4215,7 +4215,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * 2363, so the latch was still describing the third kick thousands of
          * releases later. The release is the event the title is waiting for, so
          * it is what the latch has to track. */
-        xbox_Nv2aRegCommitWrite(0x400B10, (uint32_t)(param << 2));
+        /* Opaque store: 0x400B10 shares its page with the tile-begin word the
+         * driver polls, and committing that page un-traps the tile write. */
+        if (!xbox_Nv2aRegWriteOpaque(0x400B10, (uint32_t)(param << 2)))
+            nv2a_reg_model_write(0x400B10, (uint32_t)(param << 2));
         return;
     }
     if (!s_exec_inited) {
@@ -4324,9 +4327,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * page reports unmapped to mincore(). Write it through the model the
          * guest's own reads are served from instead, which is the same place a
          * real GPU's latch would be. */
-        /* Commit-then-store: the page may not exist yet, and a store into a
-         * hole here is silently eaten. See xbox_Nv2aRegCommitWrite. */
-        if (!xbox_Nv2aRegCommitWrite(0x400B10, param))
+        /* Opaque store first: committing this page to release a fence also
+         * un-traps every other register on it, and one of those is the word the
+         * title polls. The model is the fallback, not the primary path. */
+        if (!xbox_Nv2aRegWriteOpaque(0x400B10, param))
             nv2a_reg_model_write(0x400B10, param);
         return;
     }
