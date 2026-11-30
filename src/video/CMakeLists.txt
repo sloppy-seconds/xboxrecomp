@@ -23,7 +23,20 @@ else()
     # The framebuffer window on POSIX hosts: SDL2, on the process main thread
     # (fb_present_sdl.c), which then also pumps the events the game
     # controllers are read from.
-    find_package(SDL2 REQUIRED)
-    target_sources(xbox_video PRIVATE fb_present_sdl.c)
-    target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
+    #
+    # A client that owns its own window on SDL3 sets RECOMP_NO_SDL2_WINDOW and
+    # leaves SDL2 out of the link. That is not tidiness: SDL2 and SDL3 export
+    # the same symbol names with different contracts, so a binary that links
+    # both binds every caller to whichever the linker sees first, and the
+    # loser fails without a message. Leaving both in means the window nobody
+    # uses decides whether the audio device opens.
+    if(RECOMP_NO_SDL2_WINDOW OR RECOMP_NO_SDL2)
+        # The six entry points fb_present_sdl.c would have provided come from
+        # the client, which owns the window now.
+        message(STATUS "xbox_video: SDL2 window disabled (client owns the window)")
+    else()
+        find_package(SDL2 REQUIRED)
+        target_sources(xbox_video PRIVATE fb_present_sdl.c)
+        target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
+    endif()
 endif()

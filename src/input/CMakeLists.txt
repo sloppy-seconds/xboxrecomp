@@ -24,9 +24,20 @@ if(WIN32)
     target_link_libraries(xbox_input PUBLIC platform
         $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>)
 else()
+    # keyboard_sdl.c turns SDL2 window events into key-table updates, and its
+    # only caller is fb_present_sdl.c, so a client that owns its own window
+    # (which feeds the key table through xbox_InputKeySet) does not need it.
+    #
+    # xinput_device.c is a different case: its POSIX backend is SDL2
+    # GameController, and it owns xbox_InputInit/xbox_InputAnyOpen, so removing
+    # SDL2 there means replacing the gamepad backend, not excluding a file.
+    # That is a port (SDL3 renamed it to SDL_Gamepad), not a switch, so SDL2
+    # stays linked here until that decision is made.
     find_package(SDL2 REQUIRED)
-    # The SDL window's key and focus events into that table.
-    target_sources(xbox_input PRIVATE keyboard_sdl.c)
+    if(NOT RECOMP_NO_SDL2)
+        # The SDL window's key and focus events into that table.
+        target_sources(xbox_input PRIVATE keyboard_sdl.c)
+    endif()
     target_link_libraries(xbox_input PUBLIC platform SDL2::SDL2)
 endif()
 
