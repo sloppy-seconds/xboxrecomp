@@ -4374,6 +4374,30 @@ void xbox_FreeThreadStack(uint32_t stack_top)
 #define CONTIG_LOW_RESERVE_START ((15u << 20) / CONTIG_PAGE)
 #define CONTIG_LOW_RESERVE_END   ((16u << 20) / CONTIG_PAGE)
 
+/* Kernel-shaped placement, ported from the toolkit's newer contiguous allocator
+ * (references/sdl3-xboxrecomp/src/kernel/xbox_memory_layout.c, "Contiguous allocator shaped
+ * like the Xbox kernel's"). The console hands contiguous memory out TOP-DOWN -- highest free
+ * block that fits -- and titles size their own memory plans from where it lands. The reference
+ * copy documents the consequence of getting this wrong for another title: filling upward from
+ * physical 0 gave its probe ~64 MB and its pool ~62 MB, put D3D's pushbuffer in the last 2 MB,
+ * and the first menu frame ran past the end of RAM and faulted.
+ *
+ * Floor: end of the XBE image plus the low memory the kernel keeps on hardware. The 0x4F000
+ * reproduces the measured 0x00F21000 floor for NFL 2K5 in the reference implementation.
+ * Ceiling: the window top minus the GPU instance, which the GPU-instance bridge owns. */
+#define XBOX_CONTIG_KERNEL_LOW 0x4F000u
+
+static uint32_t contig_kernel_floor(void)
+{
+    uint32_t image_end = (g_xbox_image_hi + 0xFFFu) & ~0xFFFu;
+    uint64_t floor_va = (uint64_t)XBOX_CONTIG_BASE + image_end + XBOX_CONTIG_KERNEL_LOW;
+
+    if (image_end == 0 || floor_va < (uint64_t)XBOX_CONTIG_BASE + 0x1000u
+            || floor_va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE / 2)
+        floor_va = (uint64_t)XBOX_CONTIG_BASE + 0x1000u;  /* no image known: keep page 0 out */
+    return (uint32_t)(floor_va - XBOX_CONTIG_BASE);       /* bytes above the window base */
+}
+
 /* Physical page 0 is never handed out. The real kernel keeps it, and the
  * XDK's USB stack relies on that: XPP carves its host controller structures
  * from a private 0xFE0-byte arena ending at 0x80001000, with no allocation
@@ -4504,6 +4528,32 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
 
     contig_lock();
     if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
+    /* PORTED (see contig_kernel_floor above): default placement is kernel-shaped top-down.
+     * DAH_CONTIG_BOTTOMUP=1 restores the previous upward scan so the two can be A/B'd in one
+     * binary; unset means the console's direction. */
+    {
+        static int bottomup = -1;
+        if (bottomup < 0) bottomup = getenv("DAH_CONTIG_BOTTOMUP") != NULL;
+        if (!bottomup) {
+            uint32_t floor_page = contig_kernel_floor() / CONTIG_PAGE;
+            uint32_t top = (limit < CONTIG_USABLE) ? limit : CONTIG_USABLE;
+            if (floor_page < g_contig_first_free) floor_page = g_contig_first_free;
+            if ((uint64_t)top >= (uint64_t)n) {
+                p = (top - n) & ~(align_pages - 1);
+                while (p >= floor_page && (uint64_t)p + n <= (uint64_t)top) {
+                    for (q = p; q < p + n && contig_page_free(q, 1); q++)
+                        ;
+                    if (q == p + n) {
+                        contig_take(p, n);
+                        result = XBOX_CONTIG_BASE + p * CONTIG_PAGE;
+                        break;
+                    }
+                    if (p < align_pages) break;
+                    p = (p - align_pages) & ~(align_pages - 1);
+                }
+            }
+        }
+    }
     for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
         int avoid = pass == 0;
         p = (lo_page + align_pages - 1) & ~(align_pages - 1);
