@@ -1877,6 +1877,23 @@ static uint32_t vertex_color(uint32_t index)
          |  (uint32_t)(c[2] * 255.0f);
 }
 
+/* Attribute 4 is the specular colour by the same convention that makes 3 the
+ * diffuse one. Titles that never write it leave the slot unconfigured, and the
+ * combiners then see a zero v1 -- which is what they see on real hardware too. */
+static uint32_t vertex_specular(uint32_t index)
+{
+    float c[4];
+
+    if (!s_gpu.attr[4].offset || !s_gpu.attr[4].stride)
+        return 0u;
+    if (!fetch_attr(&s_gpu.attr[4], index, c))
+        return 0u;
+    return ((uint32_t)(c[3] * 255.0f) << 24)
+         | ((uint32_t)(c[0] * 255.0f) << 16)
+         | ((uint32_t)(c[1] * 255.0f) <<  8)
+         |  (uint32_t)(c[2] * 255.0f);
+}
+
 /* ---- Fixed-function transform and lighting --------------------------------
  *
  * With TRANSFORM_EXECUTION_MODE on "fixed" (not "program") and a composite
@@ -2198,6 +2215,8 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
     o->z = v->pos[2];
     o->rhw = 1.0f / v->pos[3];
     o->diffuse = pack_color(v->d0);
+    o->specular = pack_color(v->d1);
+    o->fog = pack_color(v->fog);
     o->u = v->tex[0][0] * su;
     o->v = v->tex[0][1] * sv;
 }
@@ -2327,6 +2346,8 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
             o[k].z = p[k][2];
             o[k].rhw = p[k][3];
             o[k].diffuse = vertex_color(ix[k]);
+            o[k].specular = vertex_specular(ix[k]);
+            o[k].fog = 0xFF000000u;
             o[k].u = textured ? uv[k][0] : 0.0f;
             o[k].v = textured ? uv[k][1] : 0.0f;
         }

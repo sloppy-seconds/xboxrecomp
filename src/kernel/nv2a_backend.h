@@ -58,6 +58,16 @@ typedef struct {
     float    x, y, z;           /* surface pixels; z as the title produced it */
     float    rhw;               /* 1/w, 1 for pre-transformed batches */
     uint32_t diffuse;           /* 0xAARRGGBB */
+    /* NV2A carries a second vertex colour all the way to the combiners, where it
+     * is register v1: the final combiner's default sum is v1 + r0, so v1 is
+     * where a title's specular lands. A back end that only has `diffuse` has to
+     * fake v1 with a constant or with v0, and every program that reads it is
+     * then wrong -- on DAH that is the sun's specular on the station, which
+     * simply never appears. Zero when the title supplied no specular channel. */
+    uint32_t specular;          /* 0xAARRGGBB, combiner register v1 */
+    /* Fog factor as the rasteriser interpolated it, combiner register fog.
+     * Zero when the batch has no fog. */
+    uint32_t fog;               /* 0xAARRGGBB */
     float    u, v;              /* texels */
 } Nv2aVertex;
 
