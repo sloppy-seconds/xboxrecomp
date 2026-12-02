@@ -186,10 +186,16 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
 
 /* RECOMP_KEY_PRESS pulses a virtual key on a timer, so input can be driven and
  * verified without a focused window -- a headless run, a CI job, or a recording
- * of a menu path. It takes a VK number, optionally :hold:period in ms:
+ * of a menu path. It takes a VK number, optionally :hold:period[:count] in ms:
  *
- *   RECOMP_KEY_PRESS=0x0D              Return, 250 ms every 2 s
- *   RECOMP_KEY_PRESS=0x0D:1000:4000    held 1 s every 4 s
+ *   RECOMP_KEY_PRESS=0x0D              Return, 250 ms every 2 s, forever
+ *   RECOMP_KEY_PRESS=0x0D:1000:4000    held 1 s every 4 s, forever
+ *   RECOMP_KEY_PRESS=0x0D:120:1200:6   six presses, then the key stays up
+ *
+ * The count matters for anything a human then takes over: an endless START pulse
+ * clears PRESS START and selects NEW GAME, and then keeps opening the pause menu
+ * for the rest of the session, which reads as a strobing menu or -- if it is
+ * running unattended -- as the game having crashed.
  *
  * It writes through xbox_InputKeySet, the same writer the window uses, so the
  * mapping layer, the deadzones and the packet counter all still apply.
@@ -202,6 +208,8 @@ static void keyboard_injected_press(void)
      */
     static int  armed;
     static int  vk, hold_ms, period_ms, was_down;
+    static int  count;      /* pulses to issue; 0 = forever */
+    static int  pulses;     /* rising edges already issued */
     if (!armed) {
         const char *spec = getenv("RECOMP_KEY_PRESS");
         if (!spec || !*spec) { armed = -1; return; }
@@ -210,7 +218,14 @@ static void keyboard_injected_press(void)
         const char *c = strchr(spec, ':');
         hold_ms   = c ? (int)strtol(c + 1, NULL, 10) : 250;
         period_ms = c ? (int)strtol(c + 1, NULL, 10) : 2000;
-        if (c) { const char *c2 = strchr(c + 1, ':'); if (c2) period_ms = (int)strtol(c2 + 1, NULL, 10); }
+        if (c) {
+            const char *c2 = strchr(c + 1, ':');
+            if (c2) {
+                period_ms = (int)strtol(c2 + 1, NULL, 10);
+                const char *c3 = strchr(c2 + 1, ':');
+                if (c3) count = (int)strtol(c3 + 1, NULL, 10);
+            }
+        }
         if (hold_ms <= 0)   hold_ms = 250;
         if (period_ms <= hold_ms) period_ms = hold_ms * 8;
         armed = 1;
@@ -220,8 +235,13 @@ static void keyboard_injected_press(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     long ms = (long)(ts.tv_sec % 86400) * 1000 + ts.tv_nsec / 1000000;
     int down = (int)((ms % period_ms) < hold_ms);
+    /* Counted on the rising edge, not the window: a window that has not started
+     * yet must not consume the budget, or a late-arming run loses presses. */
+    if (count > 0 && pulses >= count)
+        down = 0;
     if (down != was_down) {
         was_down = down;
+        if (down) pulses++;
         xbox_InputKeySet(vk, down);
     }
 }
