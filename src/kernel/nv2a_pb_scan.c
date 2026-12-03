@@ -770,14 +770,24 @@ static void pb_putprobe(uint32_t put)
  * contiguous allocation, the forward distance is just modular subtraction, and
  * the two cases separate the way any ring buffer separates full from empty.
  *
- * Gated so it can be ablated without a rebuild; off by default until measured. */
+ * Gated so it can be ablated without a rebuild. It was first rejected on the
+ * wrong evidence: bad-target counts, which measure how confused the walk is
+ * rather than what damage it does, and one freeze in four runs. Measured against
+ * the damage itself -- the alpha_func audit, which counts writes that are not
+ * comparison values at all -- it takes 23-30 per run to 1-4, and 6 runs of 200 s
+ * came back 6 OK with no freeze. On by default. */
 static int pb_modput_on(void)
 {
     static int v = -1;
 
     if (v < 0) {
+        /* On by default. The walk running past the producer's PUT is what lets it
+         * decode last lap's bytes as commands, and the damage is measurable: the
+         * alpha_func audit counts 23-30 writes per run that are not comparison
+         * values at all, against 1-4 with this on. Set DAH_PB_MODPUT=0 to get the
+         * old linear-overshoot heuristic back. */
         const char *e = getenv("DAH_PB_MODPUT");
-        v = e && strcmp(e, "0") != 0;
+        v = !(e && strcmp(e, "0") == 0);
     }
     return v;
 }
