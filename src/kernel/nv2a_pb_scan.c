@@ -644,6 +644,94 @@ static int pb_in_ring(uint32_t a)
     return a >= (s_ring_lo & ~0xFFFFu) && a <= (s_ring_hi | 0xFFFFu);
 }
 
+/* ---- DAH_PB_PUTBOUND: is PUT a command boundary? --------------------
+ *
+ * Every recovery the walk makes lands on PUT, and that assumes the producer
+ * stops at a command boundary. Nothing has ever checked it, and it is the one
+ * standing assumption in the walk that would produce exactly the observed fault
+ * if it were false: a resync onto a word inside a method's parameters leaves the
+ * walk one field off, and it then reads vertex and index data as headers for the
+ * rest of the lap -- which is the shape of every bad target ever logged.
+ *
+ * Seven in-band detectors failed because they graded this scanner's own parse.
+ * This one does not. It re-parses from the ring base, a boundary established from
+ * outside the stream -- the title's own end-of-lap JUMP names it and the
+ * contiguous allocation confirms it -- and asks a question whose answer does not
+ * depend on where the walk thinks it is.
+ *
+ * Sampled, because one pass is the whole ring: a 64th of the kicks. */
+static int pb_putprobe_on(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_PUTBOUND") != NULL;
+    return v;
+}
+
+static unsigned s_put_yes, s_put_no, s_put_unreach, s_put_checked;
+
+static void pb_putprobe(uint32_t put)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t a, end;
+    unsigned steps = 0, ret_valid = 0, ret = 0, lost = 0;
+
+    if (!pb_putprobe_on() || !s_ring_n)
+        return;
+    a = s_ring[0].base;
+    end = s_ring[0].end;
+    if (put < a || put >= end)
+        return;
+    if ((++s_put_checked % 64u) != 1u)
+        return;
+
+    while (a < put && a < end && steps++ < 2000000u) {
+        uint32_t w = *(const uint32_t *)(mem + (0x80000000u | a));
+
+        if ((w & 0xE0000003u) == 0x20000000u) {   /* old-style jump */
+            a = w & 0x1FFFFFFCu;
+            continue;
+        }
+        if ((w & 3u) == 1u) {                     /* jump */
+            a = w & 0xFFFFFFFCu;
+            continue;
+        }
+        if ((w & 3u) == 2u) {                     /* call */
+            if (ret_valid) { lost = 1; break; }   /* nested: hardware errors too */
+            ret = a + 4u;
+            ret_valid = 1;
+            a = w & 0xFFFFFFFCu;
+            continue;
+        }
+        if (w == 0x00020000u) {                   /* return */
+            if (!ret_valid) { lost = 1; break; }
+            a = ret;
+            ret_valid = 0;
+            continue;
+        }
+        if (pb_hdr_kind(w)) {
+            a += 4u + ((w >> 18) & 0x7FFu) * 4u;
+            continue;
+        }
+        a += 4u;      /* reserved command: hardware errors, we keep scanning */
+    }
+
+    if (lost)
+        s_put_unreach++;
+    else if (a == put)
+        s_put_yes++;
+    else if (a > put)
+        s_put_no++;               /* stepped over it: PUT is inside a payload */
+    else
+        s_put_unreach++;
+
+    if ((s_put_yes + s_put_no + s_put_unreach) % 32u == 0u)
+        fprintf(stderr, "  [PB] PUT is a command boundary: %u yes, %u no, "
+                        "%u unreachable\n", s_put_yes, s_put_no, s_put_unreach);
+    fflush(stderr);
+}
+
 /* Has the walk reached PUT?
  *
  * Exact equality used to be the only test, and that is the hole. A CALL, a JUMP
@@ -705,6 +793,7 @@ void nv2a_pb_scan(uint32_t put_phys)
     }
     walk_start = s_get;
     pb_ring_note(put);
+    pb_putprobe(put);
     if (s_exec_enabled)
         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
 
