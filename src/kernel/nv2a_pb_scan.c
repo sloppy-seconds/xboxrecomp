@@ -863,6 +863,71 @@ static void pb_lag_sample(uint32_t get, uint32_t put)
                 s_lag_n ? s_lag_words / s_lag_n : 0u, s_lag_worst);
 }
 
+/* ---- DAH_PB_MARKGUARD: do not release D3D from a stale kick marker -----
+ *
+ * D3D's KickOff ends every submission with method 0x0310 on subchannel 5, and
+ * waits on the latch the GPU puts in PGRAPH 0x400B10 to learn how far the GPU
+ * has got. Releasing that wait is therefore a promise: everything up to that
+ * marker has been consumed, and the ring behind it is free for the producer to
+ * reuse.
+ *
+ * The walk keeps that promise when it should not. It finishes past PUT on the
+ * large majority of kicks, because it follows JUMP/CALL wherever the ring's flow
+ * goes rather than stopping at a producer-marked endpoint -- so it can reach a
+ * 0x0310 left over from last lap's ring and latch a fence for it. D3D wakes with
+ * no GPU work behind the latch, treats the ring up to that point as free, and
+ * overwrites commands the walk has not executed yet. The walk then decodes bytes
+ * the producer has already recycled, which is the shape of every bad target ever
+ * logged and of the doc's observation that header words read as zeros mid-block.
+ *
+ * xemu has the same fault and names it (issue #3170): a late NO_OPERATION trap
+ * wakes D3D's fence wait early, "pushbuffer gets overwritten", and the pusher
+ * dies on a reserved-command assert minutes to hours into GTA: Vice City. Their
+ * fix serialises guest access to DMA_GET/DMA_PUT against in-flight traps. This
+ * is the narrower version: keep the promise, but only make it for a marker that
+ * is actually inside the submission the producer has written.
+ *
+ * A marker at address A is inside the current submission when the forward
+ * distance from A to PUT is the short way round the ring. Past halfway means the
+ * producer has not wrapped to A yet, so A is last lap's and its fence is stale.
+ * Unlike the modular PUT bound this does not stall the walk, so it cannot starve
+ * rendering the way that one did. */
+static int pb_markguard_on(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_MARKGUARD") != NULL;
+    return v;
+}
+
+static unsigned s_mark_latched, s_mark_stale;
+
+int nv2a_pb_marker_fresh(void);
+int nv2a_pb_marker_fresh(void)
+{
+    uint32_t rs = s_ring_size, a, dist;
+
+    if (!pb_markguard_on() || !rs)
+        return 1;
+    a = s_pend_at;
+    if (a < s_ring[0].base || a >= s_ring[0].end)
+        return 1;
+    if (a == s_cur_put)
+        return 1;                       /* the marker is the last word: fresh */
+    dist = (s_cur_put - a) % rs;
+    if (dist > rs / 2u) {
+        s_mark_stale++;
+        if ((s_mark_stale % 256u) == 1u)
+            fprintf(stderr, "  [PB] marker 0x%08X is behind PUT 0x%08X by the "
+                            "short way round; fence not latched (%u stale, %u "
+                            "latched)\n", a, s_cur_put, s_mark_stale, s_mark_latched);
+        return 0;
+    }
+    s_mark_latched++;
+    return 1;
+}
+
 /* Feed the parameters of the method in progress to the survey and the
  * executor, up to PUT. */
 static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t start,

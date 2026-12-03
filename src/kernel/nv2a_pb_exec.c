@@ -4926,6 +4926,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (method == 0x0310 && subch == 5 && nv2a_pb_dma_walk()) {
         volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
 
+        /* Latching this latch releases D3D's fence wait, which hands the ring
+         * behind the marker back to the producer. Only make that promise for a
+         * marker inside what the producer has actually written -- see
+         * nv2a_pb_marker_fresh() in nv2a_pb_scan.c for why a stale one is
+         * reachable at all. Gated on DAH_PB_MARKGUARD. */
+        {
+            extern int nv2a_pb_marker_fresh(void);
+            if (!nv2a_pb_marker_fresh())
+                return;
+        }
+
         if (!r)
             return;
         if (!s_sem_va) {
