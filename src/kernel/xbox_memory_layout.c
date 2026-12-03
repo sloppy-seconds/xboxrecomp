@@ -715,6 +715,36 @@ static void ac97_posix_wr(void *dev, uint32_t off, uint64_t v, int size)
 
     if (size > 8)
         size = 8;
+    /* Never let the reset bit become visible at all.
+     *
+     * The deposit-then-clear sequence is correct in the single-threaded case and
+     * racy in the real one: the byte holds 0x02 for the length of the emulation,
+     * and a title that raises a channel's RR bit reads it back exactly once --
+     * MSVC hoists the load out of the wait loop -- so a read landing in that
+     * window captures 0x02 and spins on it forever. Measured: two DirectSound
+     * threads both inside the region the title raised to DISPATCH_LEVEL to make
+     * it exclusive, one thread's read inside the other's deposit-to-clear window,
+     * in 5 to 18 places per run. RECOMP_DISPATCH_GATE closes it by serialising
+     * the threads process-wide, which is the hardware's guarantee but costs
+     * concurrency.
+     *
+     * xemu closes it one level down instead: `ac97.c` stores GLOB_CNT only when
+     * the reset bits are absent, so a write requesting reset is dropped, the bit
+     * never appears set on readback, and a title spinning on "has reset finished"
+     * sees it finished immediately. There is then no window for a reader to fall
+     * into, and no serialisation needed to close one.
+     *
+     * This is that, applied to the channel RR bit, and it is exactly equivalent
+     * to what already happens rather than a new behaviour: ac97_clear_reset_bits()
+     * clears AC97_RR from the offset that was just written, so the byte's steady
+     * state after a deposit is RR-clear either way. Dropping the bit at deposit
+     * removes the interval in which it was observable, and nothing else.
+     *
+     * Only the byte at the trapped offset, because that is the only byte the
+     * clear touched. The sweep over the other channel control bytes stays in
+     * ac97_clear_reset_bits() for stores that arrive while the page is open. */
+    if (size >= 1 && ((uint8_t)v & AC97_RR))
+        v = (v & ~0xFFull) | (uint64_t)((uint8_t)v & (uint8_t)~AC97_RR);
     /* Through the kernel, so the guest's page never becomes writable.
      *
      * The alternative - open the page, store, close it - has a window in which
