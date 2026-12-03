@@ -224,27 +224,253 @@ static void pb_flow(uint32_t at, uint32_t w, uint32_t to)
     s_flow_n++;
 }
 
+extern uint32_t g_xbox_stack_base, g_xbox_stack_size;
+
+/* Whether the executor recognised a method.
+ *
+ * This is the phase ground truth the stream itself cannot give. A word decoded
+ * as a header out of phase names a method almost at random, and a random 13-bit
+ * method is not one of the ones the executor implements, so it lands in
+ * note_unhandled(). A header that decodes to a recognised method was almost
+ * certainly a real header. That makes the last recognised header a far better
+ * anchor than any parse-reach heuristic: those were defeated by 0x3F800000,
+ * whose count field decodes to 2016 and so "parses" further than any real
+ * header by construction. */
+extern uint32_t nv2a_pb_exec_unhandled_total(void);
+
+static uint32_t s_last_rec_at, s_last_rec_w;
+static int      s_last_rec_valid;
+
+/* Is a CALL/JUMP target somewhere a command stream can never live?
+ *
+ * Two ways this used to be missed. A target outside guest RAM was caught.
+ * A target inside a thread stack was not, and that is the one that bites:
+ * the walk follows a word that happens to decode as a call into a stack, and
+ * then reads stack contents as methods. Stack contents are return addresses
+ * and floats -- `from word 0x3F800000` is IEEE-754 1.0f -- and decoding them
+ * as surface state is what produced `va=0xFF040404 65289x65287 pitch=1542`
+ * and, downstream, an ARGB fill painted over the title's own objects.
+ *
+ * Measured: the bad scan addresses cluster at 0x00AFA400, 0x00B70FF0..
+ * 0x00B71354 and 0x00BA8FE4..0x00BA9000, walked word by word. The XBE image
+ * ends at 0x0029FC20, so this is not the image; XBOX_STACK_BASE 0x00780000
+ * to XBOX_HEAP_BASE 0x00F80000 is exactly where they all fall.
+ *
+ * Deliberately the stack region and nothing else. An image-region rule would
+ * be a plausible next step but is not safe in general: a title is entitled to
+ * keep a static pushbuffer in a data section. No title keeps one on a stack. */
+/* Does this word decode as a method header the DMA engine could have sent?
+ * Low bits must be 0 (else it is jump/call/return) and the count field must be
+ * non-zero -- a header with count 0 uploads nothing and no driver emits one,
+ * which is what makes it a usable phase marker: data words that happen to have
+ * low bits 0 usually carry a garbage count, and addresses like 0x00041808 have
+ * count 0. */
+/* Is this word a method header, and of which kind?
+ *
+ * The mask is the hardware's. xemu's PFIFO pusher (references/xemu-src
+ * /hw/xbox/nv2a/pfifo.c) accepts a header only when
+ *
+ *     (word & 0xE0030003) == 0x00000000      increasing
+ *     (word & 0xE0030003) == 0x40000000     non-increasing
+ *
+ * The old test here was `(w & 0x00030003) == 0`, which drops bits 31:29 from the
+ * mask. That is not a detail: any 4-byte-aligned word with bits 17,16 clear and
+ * bits 31:29 set to anything else is a header to us and a plain data word to the
+ * hardware. Guest pointers are exactly that shape -- 0x800417FC, 0x80123456 --
+ * and pushbuffers are full of them (DMA object addresses, vertex buffer bases,
+ * texture offsets). Each one read as a header eats `count` words as its
+ * parameters and leaves the walk out of phase, which is the failure this whole
+ * investigation has been chasing.
+ *
+ * Returns 0 for not-a-header, 1 for increasing, 2 for non-increasing. */
+static int pb_hdr_kind(uint32_t w)
+{
+    uint32_t m = w & 0xE0030003u;
+
+    if (m == 0x00000000u)
+        return 1;
+    if (m == 0x40000000u)
+        return 2;
+    return 0;
+}
+
+/* Whether a word could be a header, for the desync diagnostics.
+ *
+ * A declared count of zero is legal: the hardware's pusher does
+ * `if (method_count) { data } else { new command }`, so a zero-count header
+ * consumes no parameters and the next word is another command. The old test
+ * rejected count 0 as proof of misalignment, which made every check built on it
+ * wrong wherever the title legitimately sends a parameterless method. */
+static int pb_hdr_plausible(uint32_t v)
+{
+    return pb_hdr_kind(v) != 0;
+}
+
+/* Diagnostic (DAH_PB_DUMP): find where the walk left phase.
+ *
+ * A fixed window before the bad target was useless: the words there were a ramp
+ * of incrementing 16-bit pairs, i.e. the walk had already been inside data for
+ * hundreds of words. So search a wide span for the start that parses the
+ * furthest before breaking -- that start is the last in-phase header, and the
+ * header where the parse breaks is the one whose declared count does not match
+ * what follows.
+ *
+ * Throwaway. Prints a handful of lines, not a dump. */
+static void pb_ring_dump(uint32_t at)
+{
+    static int want = -1;
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t p;
+    int steps = 0;
+
+    if (want < 0)
+        want = getenv("DAH_PB_DUMP") != NULL;
+    if (!want || !s_last_rec_valid)
+        return;
+
+    /* Anchor at the last header the executor recognised -- ground truth that
+     * the scan was in phase there -- and walk forward to the failure. The
+     * first header in this run whose method the executor did NOT recognise is
+     * where phase was lost, and the one before it is the method whose declared
+     * length was wrong. */
+    fprintf(stderr, "  [PB] from last recognised header %08X (%08X) to fail %08X\n",
+            s_last_rec_at, s_last_rec_w, at);
+    for (p = s_last_rec_at; p <= at && steps++ < 64; ) {
+        uint32_t v = *(const uint32_t *)(mem + (0x80000000u | (p & PB_PHYS_MASK)));
+        uint32_t cnt, nxt;
+
+        if (v & 3u) {
+            fprintf(stderr, "  [PB]   %08X  %08X  flow\n", p, v);
+            p += 4;
+            continue;
+        }
+        cnt = (v >> 18) & 0x7FFu;
+        nxt = p + (cnt + 1u) * 4u;
+        fprintf(stderr, "  [PB]   %08X  %08X  subch=%u cnt=%u m=0x%04X -> %08X%s\n",
+                p, v, (v >> 13) & 7u, cnt, v & 0x1FFCu, nxt,
+                pb_hdr_plausible(*(const uint32_t *)(mem +
+                    (0x80000000u | (nxt & PB_PHYS_MASK)))) ? "" : "  <-- handoff breaks");
+        if (cnt == 0u)
+            break;
+        p = nxt;
+    }
+    fflush(stderr);
+}
+
+/* See pb_no_contain() in nv2a_pb_exec.c: same ablation, scan side. Split per
+ * guard so the combined result can be attributed to one of them. */
+static int pb_no_stackcheck(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_NO_CONTAIN") || getenv("DAH_NC_STACK");
+    return v;
+}
+
+static int pb_no_ringbound(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_NO_CONTAIN") || getenv("DAH_NC_RING");
+    return v;
+}
+
+static unsigned s_bad_targets;
+
+/* The per-event log is capped, so "how many lines matched" saturates at 17 and
+ * an A/B built on it cannot tell two arms apart. This is the real total. */
+unsigned nv2a_pb_scan_bad_targets(void);
+unsigned nv2a_pb_scan_bad_targets(void) { return s_bad_targets; }
+
+unsigned nv2a_pb_scan_flow_follows(void);
+unsigned nv2a_pb_scan_flow_follows(void) { return s_tot_jumps + s_tot_calls; }
+
+/* Defined below with the other diagnostics; called from the walk loop. */
+static void pb_trace_header(uint32_t at, uint32_t method, uint32_t count);
+static void pb_hdrlog(uint32_t at, uint32_t method, uint32_t count);
+
+/* An implausible flow target is treated as data, not as a transfer of control.
+ *
+ * An independent framer over a phase-clean snapshot finds **no CALL, JUMP or
+ * RETURN anywhere** between the ring base and the jump that closes the lap: the
+ * title's command stream is one linear buffer that loops. So a word that decodes
+ * as a flow but whose target is not credible is far more likely to be data the
+ * walk has stepped into than a real branch -- and resyncing to PUT in that case
+ * throws away the linear position, which is what turns one bad word into a lost
+ * phase for the rest of the lap.
+ *
+ * Gated so it can be A/B'd rather than assumed. */
+static int pb_linear_on(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_LINEAR") != NULL;
+    return v;
+}
+
+/* The stronger form: treat every flow-shaped word as data, not just the ones
+ * whose target fails the plausibility test.
+ *
+ * Measured: this scanner follows ~530 transfers of control per run, while an
+ * independent framer over a phase-clean snapshot finds **no CALL, JUMP or RETURN
+ * anywhere in the lap** -- the title's stream is one linear buffer closed by a
+ * single jump. So those ~530 are all spurious, and the earlier linear-recovery
+ * change was neutral precisely because it only rescued flows that were already
+ * rejected; the damaging ones passed the plausibility test and were still
+ * followed. */
+static int pb_noflow_on(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_NOFLOW") != NULL;
+    return v;
+}
+
+#define PB_BAD_FLOW(at, put) do {                                            \
+        if (pb_linear_on()) {                                                \
+            s_get = ((at) + 4u) & PB_PHYS_MASK;                              \
+            s_pend_left = 0;                                                 \
+            continue;                                                        \
+        }                                                                    \
+        s_get = (put);                                                       \
+        s_pend_left = 0;                                                     \
+        break;                                                               \
+    } while (0)
+
 static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
 {
-    static unsigned total;
+    const char *why = 0;
     unsigned k;
-    if (target < PB_RAM_BYTES)
+
+    if (target >= PB_RAM_BYTES)
+        why = "outside guest RAM";
+    else if (!pb_no_stackcheck() && g_xbox_stack_size
+             && target >= g_xbox_stack_base
+             && target < g_xbox_stack_base + g_xbox_stack_size)
+        why = "inside a thread stack";
+    if (!why)
         return 0;
-    if (++total <= 16 || total % 100 == 0) {
-        fprintf(stderr, "  [PB] bad target #%u 0x%08X from word 0x%08X at 0x%08X"
-                        " (PUT 0x%08X); resync\n", total, target, w, at, put);
-        if (total <= 4)
+    if (++s_bad_targets <= 16 || s_bad_targets % 100 == 0) {
+        fprintf(stderr, "  [PB] bad target #%u 0x%08X (%s) from word 0x%08X "
+                        "at 0x%08X (PUT 0x%08X); resync\n",
+                s_bad_targets, target, why, w, at, put);
+        if (s_bad_targets <= 4)
             for (k = 0; k < PB_HIST && k < s_hist_n; k++) {
                 unsigned i = (s_hist_n - 1 - k) % PB_HIST;
                 fprintf(stderr, "  [PB]   earlier header 0x%08X at 0x%08X\n",
                         s_hist[i].w, s_hist[i].at);
             }
-        if (total <= 4)
+        if (s_bad_targets <= 4)
             for (k = 0; k < PB_HIST && k < s_flow_n; k++) {
                 unsigned i = (s_flow_n - 1 - k) % PB_HIST;
                 fprintf(stderr, "  [PB]   earlier flow 0x%08X at 0x%08X -> 0x%08X\n",
                         s_flow[i].w, s_flow[i].at, s_flow[i].to);
             }
+        pb_ring_dump(at);
     }
     return 1;
 }
@@ -286,11 +512,71 @@ void nv2a_pb_resync(uint32_t get_phys)
     s_pub = s_get;
 }
 
+/* The ring's real extent, learned from the title's own DMA_PUT values.
+ *
+ * The toolkit models no NV2A DMA memory object -- no SET_OBJECT, no
+ * DMA_CONTEXT -- so the buffer's edges are not stated anywhere. But the title
+ * states them by using them: every PUT it writes is inside the ring, so the
+ * span of observed PUTs is a lower bound on the ring, and a walk that leaves
+ * that span (with slack) is not reading the pushbuffer.
+ *
+ * This is the distinction the four stream-internal checks got wrong. Those tried
+ * to tell a header from a float by looking at the word, which cannot work -- a
+ * pushbuffer has no phase marker. This asks a question the answer to which does
+ * not depend on phase: is this address inside the buffer the title demonstrably
+ * uses? Measured bad scan addresses were 0x00AFA400, 0x00B70FF0 and
+ * 0x00BA8FE4, all thread stacks, against a PUT span of 0x012F561C..0x014D7D94.
+ *
+ * Slack is one 64 KB block each way: the ring is at least as large as the
+ * extremes suggest and allocation-aligned, and a tight bound would resync on a
+ * PUT that had not yet reached the far end early in a run. */
+static uint32_t s_ring_lo = 0xFFFFFFFFu, s_ring_hi;
+static unsigned s_put_seen;
+
+static void pb_ring_note(uint32_t put)
+{
+    if (put < s_ring_lo)
+        s_ring_lo = put;
+    if (put > s_ring_hi)
+        s_ring_hi = put;
+    if (s_put_seen < 8u)
+        s_put_seen++;
+}
+
+static int pb_in_ring(uint32_t a)
+{
+    if (s_put_seen < 8u)                  /* not enough of the ring seen yet */
+        return 1;
+    return a >= (s_ring_lo & ~0xFFFFu) && a <= (s_ring_hi | 0xFFFFu);
+}
+
+/* Has the walk reached PUT?
+ *
+ * Exact equality used to be the only test, and that is the hole. A CALL, a JUMP
+ * or a parameter skip can land GET past PUT without ever equaling it, and the
+ * walk then reads whatever stale bytes sit after the producer pointer as if
+ * they were commands. Measured in one run: 6 of 17 desyncs had GET past PUT,
+ * the worst by 0x3530F0 bytes -- 3.5 MB of stale ring decoded as a command
+ * stream. That is where the garbage surface state, and so the ARGB fill painted
+ * over the title's own objects, comes from.
+ *
+ * Only the non-wrapped case gets the >= test. When GET started above PUT the
+ * ring legitimately wrapped and the walk is meant to run all the way round. */
+static int pb_at_put(uint32_t get, uint32_t put, uint32_t start)
+{
+    if (get == put)
+        return 1;
+    if (start <= put && get > put)
+        return 1;                       /* overshot: stale ring ahead */
+    return 0;
+}
+
 /* Feed the parameters of the method in progress to the survey and the
  * executor, up to PUT. */
-static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
+static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t start,
+                       uint32_t *words)
 {
-    while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
+    while (s_pend_left && s_get < PB_RAM_BYTES && !pb_at_put(s_get, put, start)) {
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
         uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
 
@@ -313,6 +599,7 @@ void nv2a_pb_scan(uint32_t put_phys)
     uint32_t put = put_phys & PB_PHYS_MASK;
     volatile uint32_t *get_reg = NULL;
     uint32_t words = 0, jumps = 0, unknown = 0;
+    uint32_t walk_start;
 
     if (!pb_walk_enabled())
         return;
@@ -320,12 +607,14 @@ void nv2a_pb_scan(uint32_t put_phys)
         s_get = put, s_pend_left = 0;
         return;
     }
+    walk_start = s_get;
+    pb_ring_note(put);
     if (s_exec_enabled)
         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
 
-    pb_consume(mem, put, &words);             /* the method PUT stalled inside */
+    pb_consume(mem, put, s_get, &words);      /* the method PUT stalled inside */
 
-    while (s_get != put) {
+    while (!pb_at_put(s_get, put, walk_start)) {
         uint32_t at, target;
         uint32_t w;
 
@@ -338,12 +627,24 @@ void nv2a_pb_scan(uint32_t put_phys)
                 s_in_call = 0;
                 s_pend_left = 0;
                 s_pub = s_get;
+                walk_start = s_get;           /* new baseline for the PUT test */
                 continue;
             }
             *get_reg = s_get;
             s_pub = s_get;
         }
         at = s_get;
+        if (!pb_no_ringbound() && !pb_in_ring(at)) {
+            static int said;
+            if (!said) {
+                said = 1;
+                fprintf(stderr, "  [PB] walk left the ring at 0x%08X (PUT span "
+                                "0x%08X..0x%08X); resync\n",
+                        at, s_ring_lo, s_ring_hi);
+            }
+            s_get = put, s_pend_left = 0;
+            break;
+        }
 
         /* Keep answering kickoffs while executing; see xbox_Nv2aAckBusyBits. */
         if (s_exec_enabled && (++s_ack_tick & 0xFFu) == 0)
@@ -364,25 +665,25 @@ void nv2a_pb_scan(uint32_t put_phys)
         }
         s_get = (s_get + 4) & PB_PHYS_MASK;
 
-        if ((w & 0xE0000003u) == 0x20000000u) {         /* old-style jump */
+        if (!pb_noflow_on() && (w & 0xE0000003u) == 0x20000000u) {  /* old-style jump */
             target = w & 0x1FFFFFFCu;
-            if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
+            if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
             pb_flow(at, w, target);
             s_get = target;
             jumps++;
             continue;
         }
-        if ((w & 3u) == 1u) {                            /* jump */
+        if (!pb_noflow_on() && (w & 3u) == 1u) {                   /* jump */
             target = w & 0xFFFFFFFCu;
-            if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
+            if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
             pb_flow(at, w, target);
             s_get = target;
             jumps++;
             continue;
         }
-        if ((w & 3u) == 2u) {                            /* call */
+        if (!pb_noflow_on() && (w & 3u) == 2u) {                  /* call */
             target = w & 0xFFFFFFFCu;
-            if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
+            if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
             if (s_in_call) {
                 /* One level only: the hardware raises a CALL error and stops
                  * the pusher. Taking it would overwrite the return address
@@ -398,7 +699,13 @@ void nv2a_pb_scan(uint32_t put_phys)
             s_get = target;
             continue;
         }
-        if ((w & 0xFFFF0003u) == 0x00020000u) {          /* return */
+        /* Hardware tests RETURN as an exact word, not a masked one: xemu's
+         * pusher uses `word == 0x00020000`. The old mask 0xFFFF0003 accepted
+         * anything with bits 31:16 == 0x0002 and low bits clear -- 0x00024000
+         * for instance -- which the hardware reads as an increasing header
+         * (method 0, count 0). Treating it as a RETURN sent the walk to the
+         * saved return address from a word that was never a RETURN. */
+        if (w == 0x00020000u) {                          /* return */
             if (s_in_call) {
                 pb_flow(at, w, s_ret);
                 s_get = s_ret;
@@ -406,11 +713,12 @@ void nv2a_pb_scan(uint32_t put_phys)
             }
             continue;
         }
-        if ((w & 0x00030003u) == 0u) {
+        if (pb_hdr_kind(w)) {
             uint32_t count  = (w >> 18) & 0x7FFu;
             uint32_t subch  = (w >> 13) & 7u;
             uint32_t method =  w & 0x1FFCu;
-            int noninc = (w & 0xE0000000u) == 0x40000000u;
+            int noninc = pb_hdr_kind(w) == 2;
+            uint32_t un0 = s_exec_enabled ? nv2a_pb_exec_unhandled_total() : 0;
 
             /* PUT bounds the parameters too. A count that runs past it must
              * not carry s_get beyond PUT (the outer loop would then replay a
@@ -422,7 +730,17 @@ void nv2a_pb_scan(uint32_t put_phys)
             s_pend_method = method;
             s_pend_subch = subch;
             s_pend_noninc = noninc;
-            pb_consume(mem, put, &words);
+            pb_consume(mem, put, walk_start, &words);
+            pb_trace_header(at, method, count);
+            pb_hdrlog(at, method, count);
+            /* Recognised => we were in phase at `at`. Remember it as the
+             * anchor for the desync dump. */
+            if (s_exec_enabled && count
+                && nv2a_pb_exec_unhandled_total() == un0) {
+                s_last_rec_at = at;
+                s_last_rec_w = w;
+                s_last_rec_valid = 1;
+            }
             unknown = 0;
             continue;
         }
@@ -478,6 +796,174 @@ int nv2a_pb_dma_walk(void)
 static int s_in_call;
 int nv2a_pb_scan_in_call(void) { return s_in_call; }
 
+/* Diagnostic (DAH_PB_TRACE): account for one BEGIN -> END pair, word for word.
+ *
+ * Every remaining phase break sits eight bytes after NV097_SET_BEGIN_END
+ * (0x17FC), i.e. at the start of a primitive's vertex data -- so pick one pair
+ * and account for every word between its halves. SET_BEGIN_END is used for both
+ * halves and the parameter tells them apart (0 == END, otherwise the primitive
+ * type), and the parameter is simply the word after the header, so it can be
+ * read straight from the ring without threading pb_consume.
+ *
+ * If the counts add up, the pair is fine and the error is elsewhere. If they do
+ * not, the last header printed before the mismatch is the one whose declared
+ * count disagrees with what follows -- which is the thing this whole
+ * investigation has been asking for. Tracing stops after the first complete
+ * pair so the output stays readable. */
+/* Diagnostic (DAH_PB_HDRLOG / DAH_PB_RAW): feed an independent decoder.
+ *
+ * Seven in-band hypotheses have failed for the same structural reason -- every
+ * one of them graded this decoder's own parse, so none could show that the parse
+ * itself is wrong. The only thing that can is a second, independent decoder over
+ * the same bytes. These two hooks supply it:
+ *
+ *   DAH_PB_RAW=<file>     the ring bytes, verbatim, s_ring_lo..s_ring_hi
+ *   DAH_PB_HDRLOG=<file>  every header this scan accepted: "at method count"
+ *
+ * tools/pb_decode.c implements xemu's framing from references/xemu-src and emits
+ * the same triple. Diffing the two lists shows the first address where the two
+ * disagree about a method boundary, which is the desync origin -- located by
+ * something other than the thing under investigation. */
+static FILE *s_hdrlog;
+static unsigned s_hdrlog_n;
+static char s_rawpath[4096];
+
+/* 256k bits = one bit per 4-byte word over the whole 1 MB PUT span, so
+ * "have I already logged this address" is a bitmap test, not a set lookup. */
+#define PB_SEEN_BITS (256u * 1024u)
+#define PB_SEEN_MAX  PB_SEEN_BITS
+static uint64_t s_pbseen[PB_SEEN_BITS / 64];
+
+static int pb_seen_test(uint32_t at)
+{
+    uint32_t i = (at >> 2) & (PB_SEEN_BITS - 1);
+    uint64_t bit = 1ull << (i & 63);
+
+    if (s_pbseen[i >> 6] & bit)
+        return 1;
+    s_pbseen[i >> 6] |= bit;
+    return 0;
+}
+
+static void pb_raw_dump(void)
+{
+    FILE *f = fopen(s_rawpath, "wb");
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t lo, hi;
+
+    if (!f)
+        return;
+    lo = s_ring_lo & ~0xFFFFu;
+    hi = (s_ring_hi | 0xFFFFu);
+    if (hi <= lo || hi - lo > PB_RAM_BYTES) {
+        fclose(f);
+        return;
+    }
+    fwrite(&lo, 4, 1, f);
+    fwrite(&hi, 4, 1, f);
+    fwrite(mem + (0x80000000u | (lo & PB_PHYS_MASK)), 1, hi - lo, f);
+    fclose(f);
+}
+
+static void pb_hdrlog(uint32_t at, uint32_t method, uint32_t count)
+{
+    const char *p;
+
+    if (s_hdrlog)
+        goto log;
+    p = getenv("DAH_PB_HDRLOG");
+    if (!p || !*p)
+        return;
+    s_hdrlog = fopen(p, "w");
+    if (!s_hdrlog)
+        return;
+    p = getenv("DAH_PB_RAW");
+    if (p && *p) {
+        snprintf(s_rawpath, sizeof s_rawpath, "%s", p);
+        atexit(pb_raw_dump);
+    }
+
+log:
+    /* One pass only. The ring is a live buffer the title overwrites every lap,
+     * so a log accumulated across the run cannot be compared against a single
+     * snapshot of the bytes -- the same address legitimately held different
+     * words at different times, and that confound produced a convincing but
+     * meaningless "count disagrees" result. Log each address once, then dump
+     * the ring right after the last of them, so log and bytes are the same
+     * moment and any remaining disagreement is a real framing or policy
+     * difference. */
+    if (!pb_seen_test(at))
+        fprintf(s_hdrlog, "%08X %04X %u\n", at, method, count);
+    if (s_rawpath[0] && (at & 0xFFFFu) >= 0xC000u)
+        pb_raw_dump();
+}
+
+static int s_pbtrace = -1, s_pbtrace_done, s_pbtrace_open, s_pbtrace_tail;
+static uint32_t s_pbtrace_at;
+
+static int pb_trace_enabled(void)
+{
+    if (s_pbtrace < 0)
+        s_pbtrace = getenv("DAH_PB_TRACE") != NULL;
+    /* Only trace once the walk has already desynced at least once: a pair from
+     * the first frames is expected to be well formed and tells us nothing, and
+     * the output would be buried long before the interesting one. */
+    return s_pbtrace && !s_pbtrace_done && s_bad_targets > 0u;
+}
+
+static void pb_trace_header(uint32_t at, uint32_t method, uint32_t count)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+
+    if (!pb_trace_enabled())
+        return;
+
+    if (method == 0x17FCu) {
+        uint32_t param = *(const uint32_t *)(mem +
+            (0x80000000u | ((at + 4u) & PB_PHYS_MASK)));
+
+        if (param == 0u) {
+            uint32_t q;
+
+            fprintf(stderr, "  [PBT] END   at 0x%08X: pair 0x%08X..0x%08X = "
+                            "%u bytes\n", at, s_pbtrace_at, at,
+                            at > s_pbtrace_at ? at - s_pbtrace_at : 0u);
+            s_pbtrace_open = 0;
+            /* The pair itself accounted for exactly in every run so far -- the
+             * walk leaves the ring on the word right AFTER END. The walk
+             * resyncs before it ever gets there, so read the next few words
+             * straight from the ring instead of waiting to be shown them. */
+            for (q = at + 8u; q < at + 40u; q += 4u) {
+                uint32_t v = *(const uint32_t *)(mem +
+                    (0x80000000u | (q & PB_PHYS_MASK)));
+                int kind = pb_hdr_kind(v);
+
+                fprintf(stderr, "  [PBT]   after END 0x%08X = %08X  %s\n", q, v,
+                        kind == 1 ? "INC header" : kind == 2 ? "NONINC header"
+                              : (v & 3u) == 1u ? "JUMP"
+                              : (v & 3u) == 2u ? "CALL"
+                              : v == 0x00020000u ? "RETURN"
+                              : "data / no match");
+            }
+            s_pbtrace_done = 1;
+        } else {
+            fprintf(stderr, "  [PBT] BEGIN at 0x%08X type=0x%X\n", at, param);
+            s_pbtrace_at = at;
+            s_pbtrace_open = 1;
+        }
+        return;
+    }
+    if (s_pbtrace_open)
+        fprintf(stderr, "  [PBT]   hdr 0x%08X m=0x%04X cnt=%u eats %u bytes\n",
+                at, method, count, (count + 1u) * 4u);
+    else if (s_pbtrace_tail > 0) {
+        fprintf(stderr, "  [PBT]   after END: 0x%08X m=0x%04X cnt=%u\n",
+                at, method, count);
+        if (--s_pbtrace_tail == 0)
+            s_pbtrace_done = 1;
+    }
+}
+
 static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                                 uint32_t *jumps, uint32_t *unknown)
 {
@@ -489,7 +975,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
         va += 4;
         words++;
 
-        if ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u) {
+        if (!pb_noflow_on() && ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u)) {
             uint32_t target = (w & 3u) == 1u ? (w & 0xFFFFFFFCu)
                                              : (w & 0x1FFFFFFCu);
             (*jumps)++;
@@ -499,12 +985,12 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             end_va = va + 0x400000u;
             continue;
         }
-        if ((w & 0xFFFF0003u) == 0x00020000u) {  /* RETURN */
+        if (w == 0x00020000u) {  /* RETURN -- exact word, as the hardware tests it */
             if (in_call)
                 break;
             continue;
         }
-        if ((w & 3u) == 2u) {                    /* CALL */
+        if (!pb_noflow_on() && (w & 3u) == 2u) {  /* CALL */
             if (!in_call) {
                 uint32_t sub = 0x80000000u | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
                 s_tot_calls++;
@@ -514,11 +1000,11 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             }
             continue;
         }
-        if ((w & 0x00030003u) == 0u) {
+        if (pb_hdr_kind(w)) {
             uint32_t count  = (w >> 18) & 0x7FFu;
             uint32_t subch  = (w >> 13) & 7u;
             uint32_t method =  w & 0x1FFCu;
-            int noninc = (w & 0xE0000000u) == 0x40000000u;
+            int noninc = pb_hdr_kind(w) == 2;
 
             for (uint32_t i = 0; i < count && va < end_va; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
