@@ -813,6 +813,37 @@ static uint32_t pb_mod_avail(uint32_t get, uint32_t put, int *ok)
     return avail > rs / 2u ? 0u : avail;
 }
 
+/* Is a JUMP/CALL target inside what the producer has actually committed?
+ *
+ * Stopping linear flow at PUT is only half the bound. A flow target is assigned
+ * to get and then re-tested by the loop condition, so a target past PUT puts the
+ * walk in last lap's ring -- and once it is there, the modular rule reads a walk
+ * 1.4 MB ahead as a walk 0.6 MB behind, because that is the half of the ring a
+ * ring buffer cannot distinguish. Every clobber left over after the linear bound
+ * arrives this way: the probe shows get with 396-657 KB apparently still to run,
+ * which is not a walk behind the producer, it is a walk the producer lapped.
+ *
+ * The contract makes this safe to forbid rather than merely cautious: the producer
+ * advances PUT only over commands it has written, so a legitimate target cannot
+ * live past it. A target that does is either a mis-decode or a stale word.
+ */
+static unsigned s_rs_flowbound;
+
+static int pb_flow_allowed(uint32_t target, uint32_t put)
+{
+    int ok;
+    uint32_t avail;
+
+    if (!pb_modput_on() || !s_ring_n || put == 0)
+        return 1;
+    avail = pb_mod_avail(target, put, &ok);
+    if (!ok)
+        return 1;
+    if (avail == 0u)
+        s_rs_flowbound++;
+    return avail != 0u;
+}
+
 static int pb_at_put(uint32_t get, uint32_t put, uint32_t start)
 {
     if (pb_modput_on()) {
@@ -878,12 +909,12 @@ static void pb_lag_sample(uint32_t get, uint32_t put)
     if ((s_lag_n % 512u) == 0u)
         fprintf(stderr, "  [LAG] %u kicks, %u ahead of PUT (%u%%), mean lag "
                         "%u bytes, worst %u | resync moved=%u escape=%u oob=%u "
-                        "runaway=%u nested=%u\n",
+                        "runaway=%u nested=%u flowbound=%u\n",
                 s_lag_n, s_lag_ahead,
                 s_lag_n ? s_lag_ahead * 100u / s_lag_n : 0u,
                 s_lag_n ? s_lag_words / s_lag_n : 0u, s_lag_worst,
-                s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested);
-}
+                s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested,
+                s_rs_flowbound);}
 
 /* ---- DAH_PB_MARKGUARD: do not release D3D from a stale kick marker -----
  *
@@ -1061,6 +1092,7 @@ void nv2a_pb_scan(uint32_t put_phys)
         if (!pb_noflow_on() && (w & 0xE0000003u) == 0x20000000u) {  /* old-style jump */
             target = w & 0x1FFFFFFCu;
             if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
+            if (!pb_flow_allowed(target, put)) { s_rs_flowbound++; break; }
             pb_flow(at, w, target);
             s_get = target;
             jumps++;
@@ -1069,6 +1101,7 @@ void nv2a_pb_scan(uint32_t put_phys)
         if (!pb_noflow_on() && (w & 3u) == 1u) {                   /* jump */
             target = w & 0xFFFFFFFCu;
             if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
+            if (!pb_flow_allowed(target, put)) { s_rs_flowbound++; break; }
             pb_flow(at, w, target);
             s_get = target;
             jumps++;
@@ -1077,6 +1110,7 @@ void nv2a_pb_scan(uint32_t put_phys)
         if (!pb_noflow_on() && (w & 3u) == 2u) {                  /* call */
             target = w & 0xFFFFFFFCu;
             if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
+            if (!pb_flow_allowed(target, put)) { s_rs_flowbound++; break; }
             if (s_in_call) {
                 /* One level only: the hardware raises a CALL error and stops
                  * the pusher. Taking it would overwrite the return address
