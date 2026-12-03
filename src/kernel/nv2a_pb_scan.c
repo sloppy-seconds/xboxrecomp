@@ -294,6 +294,66 @@ static int pb_hdr_kind(uint32_t w)
     return 0;
 }
 
+/* ---- Learned method arity -------------------------------------------------
+ *
+ * The residual clobbers are blocks that no producer could have emitted: a header
+ * opening at 0x0194 (SET_CONTEXT_DMA_COLOR) with count 109, at 0x0210
+ * (SET_SURFACE_COLOR_OFFSET) with count 120, at 0x0324 (SET_POLY_SMOOTH_ENABLE)
+ * with count 201. All three are single-word methods, so the block is proof the
+ * walk reached `at` out of phase and read a data word as a header.
+ *
+ * A range test for "single-word methods" was tried in the first session and
+ * flagged 620,344 blocks, because the range is not uniform: 0x01C0-0x01FC is
+ * texture shader space and 0x0200+ is NV20 vertex attributes, and both take
+ * multi-word blocks legitimately. xemu does not carry an arity table either -- it
+ * accumulates multi-word methods inside their handlers -- so there is nothing to
+ * copy.
+ *
+ * The title itself knows which methods take blocks. Two bitmaps over the 2048
+ * method slots record what this title actually emits: methods seen with count 1,
+ * and methods seen with count > 1. A block opening on a method in the first set
+ * and not the second is a phase error. The rule is conservative in the right
+ * direction and self-healing: a method never seen is never flagged, and a method
+ * seen as a block once is never flagged again.
+ */
+#define PB_MIDX(m) ((((m) & 0x1FFCu) >> 2) & 0x7FFu)
+static uint64_t s_arity_one[32], s_arity_blk[32];
+
+static int pb_arity_on(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_ARITY") ? 1 : 0;
+    return v;
+}
+
+static void pb_arity_note(uint32_t method, uint32_t count)
+{
+    uint32_t i = PB_MIDX(method) >> 6;
+    uint64_t bit = 1ull << (PB_MIDX(method) & 63u);
+
+    if (count > 1)
+        s_arity_blk[i] |= bit;
+    else if (count == 1)
+        s_arity_one[i] |= bit;
+}
+
+/* Records the observation, and says whether this header contradicts one. */
+static int pb_arity_check(uint32_t method, uint32_t count)
+{
+    uint32_t i = PB_MIDX(method) >> 6;
+    uint64_t bit = 1ull << (PB_MIDX(method) & 63u);
+    int bad = 0;
+
+    if (!pb_arity_on())
+        return 0;
+    if (count > 1)
+        bad = (s_arity_one[i] & bit) && !(s_arity_blk[i] & bit);
+    pb_arity_note(method, count);
+    return bad;
+}
+
 /* Whether a word could be a header, for the desync diagnostics.
  *
  * A declared count of zero is legal: the hardware's pusher does
@@ -686,7 +746,7 @@ static void pb_putprobe(uint32_t put)
     uint32_t a, end;
     unsigned steps = 0, ret_valid = 0, ret = 0, lost = 0;
 
-    if (!pb_putprobe_on() || !s_ring_n)
+    if ((!pb_putprobe_on() && !pb_arity_on()) || !s_ring_n)
         return;
     a = s_ring[0].base;
     end = s_ring[0].end;
@@ -720,7 +780,14 @@ static void pb_putprobe(uint32_t put)
             continue;
         }
         if (pb_hdr_kind(w)) {
-            a += 4u + ((w >> 18) & 0x7FFu) * 4u;
+            uint32_t cnt = (w >> 18) & 0x7FFu;
+
+            /* This parse is the authoritative one -- it starts from a boundary
+             * established outside the walk and PUTBOUND showed it lands on PUT --
+             * so it is where arity should be learned from. */
+            if (pb_arity_on())
+                pb_arity_note(w & 0x1FFCu, cnt);
+            a += 4u + cnt * 4u;
             continue;
         }
         a += 4u;      /* reserved command: hardware errors, we keep scanning */
@@ -735,7 +802,8 @@ static void pb_putprobe(uint32_t put)
     else
         s_put_unreach++;
 
-    if ((s_put_yes + s_put_no + s_put_unreach) % 8u == 0u)
+    if (pb_putprobe_on()
+        && (s_put_yes + s_put_no + s_put_unreach) % 8u == 0u)
         fprintf(stderr, "  [PB] PUT is a command boundary: %u yes, %u no, "
                         "%u unreachable\n", s_put_yes, s_put_no, s_put_unreach);
     fflush(stderr);
@@ -827,7 +895,7 @@ static uint32_t pb_mod_avail(uint32_t get, uint32_t put, int *ok)
  * advances PUT only over commands it has written, so a legitimate target cannot
  * live past it. A target that does is either a mis-decode or a stale word.
  */
-static unsigned s_rs_flowbound;
+static unsigned s_rs_flowbound, s_rs_arity;
 
 static int pb_flow_allowed(uint32_t target, uint32_t put)
 {
@@ -909,12 +977,12 @@ static void pb_lag_sample(uint32_t get, uint32_t put)
     if ((s_lag_n % 512u) == 0u)
         fprintf(stderr, "  [LAG] %u kicks, %u ahead of PUT (%u%%), mean lag "
                         "%u bytes, worst %u | resync moved=%u escape=%u oob=%u "
-                        "runaway=%u nested=%u flowbound=%u\n",
+                        "runaway=%u nested=%u flowbound=%u arity=%u\n",
                 s_lag_n, s_lag_ahead,
                 s_lag_n ? s_lag_ahead * 100u / s_lag_n : 0u,
                 s_lag_n ? s_lag_words / s_lag_n : 0u, s_lag_worst,
                 s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested,
-                s_rs_flowbound);}
+                s_rs_flowbound, s_rs_arity);}
 
 /* ---- DAH_PB_MARKGUARD: do not release D3D from a stale kick marker -----
  *
@@ -1153,6 +1221,15 @@ void nv2a_pb_scan(uint32_t put_phys)
              * lap of stale ring contents), nor be forgotten (the leftover
              * parameters would be read as headers): the method stays pending
              * and the next walk finishes it. */
+            /* A block on a method this title only ever emits as a single word
+             * means we are not in phase here. Executing it is exactly the damage:
+             * its parameters land on 109 consecutive methods, one of which is
+             * SET_ALPHA_FUNC. Stop, resync, and let the next kick start again. */
+            if (pb_arity_check(method, count)) {
+                s_rs_arity++;
+                s_get = put, s_pend_left = 0;
+                break;
+            }
             s_pend_left = count;
             s_pend_i = 0;
             s_pend_method = method;
