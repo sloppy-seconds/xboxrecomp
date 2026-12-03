@@ -1142,6 +1142,35 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t start,
     }
 }
 
+/* ---- DAH_PB_STALL: a detector that measures progress, not plausibility ----
+ *
+ * Every instrument built so far grades whether the walk decoded nonsense. The two
+ * post-bound crashes had the opposite signature: the walk had barely moved
+ * (moved=0, escape=1) before the title died in the DirectSound list. Nothing in
+ * the toolkit measures the walk stopping.
+ *
+ * The mechanism worth catching is the modular bound's blind spot. avail is 0 both
+ * when the ring is genuinely empty and when the walk sits more than half a lap
+ * ahead, and from inside the ring the two are indistinguishable. If GET and PUT
+ * ever settle into the second state the walk concludes there is nothing to do,
+ * forever, the GPU stops advancing, and D3D's fence code takes its "GPU far
+ * behind" path -- a route to the title corrupting its own audio list that does not
+ * involve the walk mis-decoding anything at all.
+ *
+ * So: count consecutive kicks that consumed zero words, and when a streak gets
+ * long, report what the walk believed at the time.
+ */
+static unsigned s_stall_streak, s_stall_worst, s_stall_events;
+
+static int pb_stall_on(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_STALL") ? 1 : 0;
+    return v;
+}
+
 void nv2a_pb_scan(uint32_t put_phys)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
@@ -1341,6 +1370,27 @@ void nv2a_pb_scan(uint32_t put_phys)
     s_tot_unknown += unknown;
     s_tot_jumps += jumps;
     s_tot_segments++;
+
+    if (pb_stall_on()) {
+        if (words == 0u) {
+            s_stall_streak++;
+            if (s_stall_streak == 64u || (s_stall_streak > 64u &&
+                                          (s_stall_streak % 512u) == 0u)) {
+                int ok = 0;
+                uint32_t avail = pb_mod_avail(s_get, put, &ok);
+                uint32_t raw = s_ring_size ? (put - s_get) % s_ring_size : 0u;
+
+                s_stall_events++;
+                fprintf(stderr, "  [STALL] %u kicks, 0 words | get=%08X put=%08X"
+                                " raw_to_put=%u avail=%u known=%d pend=%u\n",
+                        s_stall_streak, s_get, put, raw, avail, ok, s_pend_left);
+            }
+        } else {
+            s_stall_streak = 0;
+        }
+        if (s_stall_streak > s_stall_worst)
+            s_stall_worst = s_stall_streak;
+    }
 }
 
 /* RECOMP_PB_WALK=dma selects the DMA-engine walk above. The default is the
