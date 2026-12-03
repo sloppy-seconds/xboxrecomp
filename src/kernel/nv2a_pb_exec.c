@@ -3684,11 +3684,28 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
             || (T.minx >= s_vtx_bx - s_vtx_br && T.maxx <= s_vtx_bx + s_vtx_br
                 && T.miny >= s_vtx_by - s_vtx_br && T.maxy <= s_vtx_by + s_vtx_br))) {
         const VertexAttr *tc = texcoord_attr();
+        uint32_t smp_ = 0;
+        int su_ = (int)((va->tex[0][0] + vb->tex[0][0] + vc->tex[0][0]) / 3.0f);
+        int sv_ = (int)((va->tex[0][1] + vb->tex[0][1] + vc->tex[0][1]) / 3.0f);
+
+        /* Clamp to this texture's own extent. The raster path wraps or clamps
+         * per the texture's wrap mode before sampling; passing a probe's raw
+         * texel coordinate straight through reads past the allocation and
+         * faults for real -- a run with this probe unclamped died at flip ~351
+         * with an out-of-bounds read on a 128x480 surface. */
+        if (su_ < 0) su_ = 0;
+        if (sv_ < 0) sv_ = 0;
+        if (s_gpu.texs[0].width && su_ >= (int)s_gpu.texs[0].width)
+            su_ = (int)s_gpu.texs[0].width - 1;
+        if (s_gpu.texs[0].height && sv_ >= (int)s_gpu.texs[0].height)
+            sv_ = (int)s_gpu.texs[0].height - 1;
+        if (!sample_texture((uint32_t)su_, (uint32_t)sv_, &smp_))
+            smp_ = 0xBADF00Du;   /* sample refused: texture invalid */
 
         fprintf(stderr, "[VTX] f=%u bbox=%d,%d %dx%d tex=%d nontex=%d "
                         "tc=%d(%08X/%u) tex0=%08X %ux%u fmt%02X "
                         "uv=%.3f,%.3f|%.3f,%.3f|%.3f,%.3f d0=%.2f,%.2f,%.2f|%.2f,%.2f,%.2f|%.2f,%.2f,%.2f "
-                        "atest=%u func=%u ref=%u blend=%d cm=%08X\n",
+                        "atest=%u func=%u ref=%u blend=%d cm=%08X smp=%08X\n",
                 s_gpu.flips, T.minx, T.miny, T.maxx - T.minx, T.maxy - T.miny,
                 T.textured, s_xf_no_tex, (int)(tc - s_gpu.attr),
                 tc->offset, tc->stride,
@@ -3701,7 +3718,7 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
                 vb->d0[0], vb->d0[1], vb->d0[2],
                 vc->d0[0], vc->d0[1], vc->d0[2],
                 s_gpu.alpha_test, s_gpu.alpha_func, s_gpu.alpha_ref,
-                s_gpu.blend_enable, s_gpu.color_mask);
+                s_gpu.blend_enable, s_gpu.color_mask, smp_);
     }
     if (T.minx >= T.maxx || T.miny >= T.maxy) {
         s_gpu.tris_skipped_offscreen++;
@@ -4760,6 +4777,47 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
+    extern void nv2a_pb_scan_header(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+    extern void nv2a_pb_scan_pos(uint32_t *, uint32_t *);
+    /* DAH_FUNCLOG=1 keeps a short ring of the calls it has seen so a suspect
+     * write can be read in context. A bogus NV097_SET_ALPHA_FUNC -- 0x00100B80,
+     * which is an offset and not a comparison -- is only diagnosable against its
+     * neighbours: whether a header was consumed as a parameter, or a count ran
+     * long, shows in the calls around it and not in the call itself. */
+    static struct { uint32_t subch, method, param, flip; } s_hist[24];
+    static unsigned s_hist_i, s_hist_tail;
+    static int s_hist_on = -1;
+
+    if (s_hist_on < 0)
+        s_hist_on = getenv("DAH_FUNCLOG") ? 1 : 0;
+    if (s_hist_on) {
+        /* The control measurement: how far the walk trails production, sampled
+         * evenly rather than only at a suspect write. Without it, "the walk was
+         * a megabyte behind when the bad write happened" cannot be told apart
+         * from "the walk is always a megabyte behind", and only the second of
+         * those makes the lag the cause rather than a bystander. */
+        static unsigned lag_n;
+
+        if ((++lag_n & 0x3FFu) == 0) {
+            extern void nv2a_pb_scan_pos(uint32_t *, uint32_t *);
+            uint32_t g_ = 0, p_ = 0;
+
+            nv2a_pb_scan_pos(&g_, &p_);
+            fprintf(stderr, "[LAG] get=%08X put=%08X behind=%u words\n",
+                    g_, p_, ((p_ - g_) & 0x0FFFFFFFu) / 4u);
+        }
+        if (s_hist_tail) {
+            fprintf(stderr, "[FUNC]   after  subch %u m 0x%04X p 0x%08X\n",
+                    subch, method, param);
+            if (--s_hist_tail == 0)
+                fprintf(stderr, "[FUNC]   -- end of suspect window --\n");
+        }
+        s_hist[s_hist_i % 24].subch = subch;
+        s_hist[s_hist_i % 24].method = method;
+        s_hist[s_hist_i % 24].param = param;
+        s_hist[s_hist_i % 24].flip = s_gpu.flips;
+        s_hist_i++;
+    }
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
@@ -4989,8 +5047,80 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
     /* Alpha test and fog. */
     case 0x0300: s_gpu.alpha_test = param; break;
-    case 0x033C: s_gpu.alpha_func = param; break;
-    case 0x0340: s_gpu.alpha_ref = param; break;
+    case 0x033C:
+        s_gpu.alpha_func = param;
+        {
+            /* DAH_FUNCLOG=1: the destination-select screen is deterministic, yet
+             * alpha_func read 0x7B0217 in one run and 0x23D0E0E in another. A
+             * deterministic screen cannot produce a varying register, so either
+             * the game writes something wider than the 4-bit field and we are
+             * mis-shifting, or a parameter is being paired with the wrong method.
+             * Logging the writes themselves settles which. */
+            static int funclog = -1;
+
+            if (funclog < 0)
+                funclog = getenv("DAH_FUNCLOG") ? 1 : 0;
+            if (funclog) {
+                int bad = (param < 0x200 || param > 0x207);
+
+                fprintf(stderr, "[FUNC] f=%u 033C alpha_func <- %08X%s\n",
+                        s_gpu.flips, param, bad ? "  <-- NOT A COMPARISON" : "");
+                if (bad) {
+                    unsigned k, n = s_hist_i < 24 ? s_hist_i : 24;
+                    uint32_t hat = 0, hm = 0, hc = 0, hi = 0;
+
+                    nv2a_pb_scan_header(&hat, &hm, &hc, &hi);
+                    {
+                        uint32_t g_ = 0, p_ = 0;
+
+                        nv2a_pb_scan_pos(&g_, &p_);
+                        fprintf(stderr,
+                                "[FUNC]   walk get=%08X put=%08X (header is %d words behind get)\n",
+                                g_, p_,
+                                (int)((g_ - hat) / 4u));
+                    }
+                    fprintf(stderr,
+                            "[FUNC]   from header @%08X method %04X count %u (this is word %u)\n",
+                            hat, hm, hc, hi);
+
+                    /* The header and its first parameters, as raw words. A block
+                     * whose params read as a coherent run of state values is a
+                     * real block; one whose params read as float triples or index
+                     * ramps is a phantom header -- a data word that happened to
+                     * satisfy the header mask -- and the commands after it are
+                     * fiction. Only the bytes can say which. */
+                    {
+                        const uint8_t *mem_ = (const uint8_t *)xbox_GetMemoryOffset();
+                        uint32_t base_ = hat & 0x0FFFFFFFu;
+                        int k_;
+
+                        for (k_ = 0; k_ < 12; k_++) {
+                            uint32_t w_;
+
+                            memcpy(&w_, mem_ + base_ + (unsigned)k_ * 4u, 4u);
+                            fprintf(stderr, "[FUNC]   raw[%2d] @%08X = %08X\n",
+                                    k_, base_ + (unsigned)k_ * 4u, w_);
+                        }
+                    }
+
+                    for (k = 0; k < n; k++) {
+                        unsigned idx = (s_hist_i - n + k) % 24;
+
+                        fprintf(stderr, "[FUNC]   before subch %u m 0x%04X p 0x%08X (f=%u)\n",
+                                s_hist[idx].subch, s_hist[idx].method,
+                                s_hist[idx].param, s_hist[idx].flip);
+                    }
+                    s_hist_tail = 10;   /* print the calls that follow too */
+                }
+            }
+        }
+        break;
+    case 0x0340:
+        s_gpu.alpha_ref = param;
+        if (getenv("DAH_FUNCLOG"))
+            fprintf(stderr, "[FUNC] f=%u 0340 alpha_ref  <- %08X\n",
+                    s_gpu.flips, param);
+        break;
     case 0x02A4: s_gpu.fog_enable = param; break;
     case 0x02A8: s_gpu.fog_color = param; break;  /* R in bits 0-7 */
     case 0x029C: s_gpu.fog_mode = param; break;

@@ -483,6 +483,26 @@ static int      s_in_call;
  * header instead would decode vertex data as commands. (D3D streams large
  * inline arrays across several kicks, so this is routine, not a desync.) */
 static uint32_t s_pend_left, s_pend_i, s_pend_method, s_pend_subch;
+/* Diagnostics only: the header currently being fed, and where the walk stands
+ * against the producer. The executor sees (method, param) and cannot tell a
+ * lone register write from the 97th word of a block whose count ran long; only
+ * the scanner knows the header's address, length, and the current GET/PUT. */
+static uint32_t s_pend_at, s_pend_count, s_cur_put;
+
+void nv2a_pb_scan_header(uint32_t *at, uint32_t *method, uint32_t *count,
+                         uint32_t *index)
+{
+    *at = s_pend_at;
+    *method = s_pend_method;
+    *count = s_pend_count;
+    *index = s_pend_i;
+}
+
+void nv2a_pb_scan_pos(uint32_t *get, uint32_t *put)
+{
+    *get = s_get;
+    *put = s_cur_put;
+}
 static int      s_pend_noninc;
 
 /* DMA_GET is the GPU's fetch pointer: nothing at or past it has been read, and
@@ -600,6 +620,8 @@ void nv2a_pb_scan(uint32_t put_phys)
     volatile uint32_t *get_reg = NULL;
     uint32_t words = 0, jumps = 0, unknown = 0;
     uint32_t walk_start;
+
+    s_cur_put = put;
 
     if (!pb_walk_enabled())
         return;
@@ -728,6 +750,8 @@ void nv2a_pb_scan(uint32_t put_phys)
             s_pend_left = count;
             s_pend_i = 0;
             s_pend_method = method;
+            s_pend_at = at;
+            s_pend_count = count;
             s_pend_subch = subch;
             s_pend_noninc = noninc;
             pb_consume(mem, put, walk_start, &words);
