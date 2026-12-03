@@ -587,6 +587,10 @@ static unsigned s_put_seen;
 #define PB_RING_MIN 0x10000u          /* a pushbuffer is not a page-sized block */
 static struct { uint32_t base, end; } s_ring[PB_RING_MAX];
 static unsigned s_ring_n;
+/* The ring's size when it is exactly one contiguous block, else 0. The
+ * modular PUT test below needs a single wrap-around space to do arithmetic
+ * in; two blocks is not one ring however the allocator numbered them. */
+static uint32_t s_ring_size;
 /* How often the walk was actually outside the ring. The per-event line prints
  * once, so without this the bound looks inert: an A/B on the log count reads 1
  * however much work it is doing -- the same capped-log trap that made an earlier
@@ -623,6 +627,11 @@ static void pb_ring_note(uint32_t put)
     base &= 0x0FFFFFFFu;              /* physical, as the walk numbers addresses */
     s_ring[s_ring_n].base = base;
     s_ring[s_ring_n].end = base + size;
+    /* Only a single block is a ring. A second one means the walk is being
+     * handed submissions across allocations, and modular distance across two
+     * disjoint ranges is meaningless, so the wrap-safe PUT test turns itself
+     * off rather than guess. */
+    s_ring_size = (s_ring_n == 0u) ? size : 0u;
     fprintf(stderr, "  [PB] ring #%u = 0x%08X..0x%08X (%u bytes: the contiguous "
                     "allocation holding PUT 0x%08X)\n",
             s_ring_n + 1, base, base + size, size, put);
@@ -744,13 +753,114 @@ static void pb_putprobe(uint32_t put)
  *
  * Only the non-wrapped case gets the >= test. When GET started above PUT the
  * ring legitimately wrapped and the walk is meant to run all the way round. */
+/* ---- DAH_PB_MODPUT: xemu's stop-at-PUT, made wrap-safe -----------------
+ *
+ * The old test below cannot answer the one question that matters when get has
+ * passed put: is the producer still to wrap round to us, or have we run ahead
+ * into ring the producer has not written yet? It returns "keep going" for the
+ * first and, because the two look identical, for the second as well. That is
+ * the measured 8% of samples with get ahead of put, and running ahead of put is
+ * what lets stale ring bytes be decoded as commands -- the phantom block, the
+ * SET_ALPHA_FUNC clobber, the DSOUND list.
+ *
+ * xemu never has to ask, because it computes `put - get` over a region of known
+ * length and simply has nothing to do when that is empty. The rule was tried
+ * verbatim and stalled at flip 203, but that was without a ring size: `get >=
+ * put` mis-fires on every legitimate wrap. With the extent known from the
+ * contiguous allocation, the forward distance is just modular subtraction, and
+ * the two cases separate the way any ring buffer separates full from empty.
+ *
+ * Gated so it can be ablated without a rebuild; off by default until measured. */
+static int pb_modput_on(void)
+{
+    static int v = -1;
+
+    if (v < 0) {
+        const char *e = getenv("DAH_PB_MODPUT");
+        v = e && strcmp(e, "0") != 0;
+    }
+    return v;
+}
+
+/* Words still to run from get forward to put, or 0 when there is nothing to do.
+ * *ok is 0 when the ring is not known as one block and the caller must fall back
+ * to the old heuristic. */
+static uint32_t pb_mod_avail(uint32_t get, uint32_t put, int *ok)
+{
+    uint32_t rs = s_ring_size, avail;
+
+    if (!rs || get < s_ring[0].base || get >= s_ring[0].end
+            || put < s_ring[0].base || put >= s_ring[0].end) {
+        *ok = 0;
+        return 0;
+    }
+    avail = (put - get) % rs;
+    /* More than half the ring ahead means we are not behind the producer at
+     * all, we are in front of it: it has not reached get yet, so everything
+     * between here and put is last lap's bytes. A ring buffer distinguishes
+     * full from empty the same way -- one slot is sacrificed to ambiguity. */
+    *ok = 1;
+    return avail > rs / 2u ? 0u : avail;
+}
+
 static int pb_at_put(uint32_t get, uint32_t put, uint32_t start)
 {
+    if (pb_modput_on()) {
+        int ok;
+        uint32_t avail = pb_mod_avail(get, put, &ok);
+
+        if (ok)
+            return avail == 0u;
+    }
     if (get == put)
         return 1;
     if (start <= put && get > put)
         return 1;                       /* overshot: stale ring ahead */
     return 0;
+}
+
+/* ---- DAH_PB_LAG: how often is the walk ahead of the producer? ----------
+ *
+ * The mechanism the change above targets, measured directly instead of through
+ * a downstream symptom: samples where get has passed put. The original
+ * measurement was 1,302 of 16,257 samples, 8%. If the modular rule works this
+ * goes to zero, and it says so in seconds rather than in crash rates at 400 s.
+ * Diagnostic; the numbers are also what would justify keeping the gate on. */
+static int pb_lag_on(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_LAG") != NULL;
+    return v;
+}
+
+static unsigned s_lag_n, s_lag_ahead, s_lag_words, s_lag_worst;
+
+static void pb_lag_sample(uint32_t get, uint32_t put)
+{
+    int ok;
+    uint32_t avail;
+
+    if (!pb_lag_on())
+        return;
+    avail = pb_mod_avail(get, put, &ok);
+    if (!ok)
+        return;
+    s_lag_n++;
+    if (avail == 0u && get != put) {
+        s_lag_ahead++;
+    } else {
+        s_lag_words += avail;
+        if (avail > s_lag_worst)
+            s_lag_worst = avail;
+    }
+    if ((s_lag_n % 512u) == 0u)
+        fprintf(stderr, "  [LAG] %u kicks, %u ahead of PUT (%u%%), mean lag "
+                        "%u bytes, worst %u\n",
+                s_lag_n, s_lag_ahead,
+                s_lag_n ? s_lag_ahead * 100u / s_lag_n : 0u,
+                s_lag_n ? s_lag_words / s_lag_n : 0u, s_lag_worst);
 }
 
 /* Feed the parameters of the method in progress to the survey and the
@@ -784,6 +894,7 @@ void nv2a_pb_scan(uint32_t put_phys)
     uint32_t walk_start;
 
     s_cur_put = put;
+    pb_lag_sample(s_get == 0xFFFFFFFFu ? put : s_get, put);
 
     if (!pb_walk_enabled())
         return;
