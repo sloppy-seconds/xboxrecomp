@@ -19,6 +19,78 @@ static NV2AState *g_nv2a = NULL;
 static MemoryRegion g_vram_region;
 static MemoryRegion g_ramin_region;
 
+/* Diagnostic: what DMA objects did the title actually put in RAMIN, and at what
+ * offsets? The colour path passes 0x1D78 a parameter of 1 and a surface offset
+ * of 0x370; a RAMIN byte offset of 1 is not plausible (objects are 16- or
+ * 32-byte aligned), so the open question is whether that parameter is a RAMIN
+ * byte offset or a RAMHT index. Listing the populated objects answers it: if
+ * the offsets are small and aligned, it is a byte offset and dma_resolve() can
+ * call nv_dma_load() directly. Throwaway. */
+void nv2a_diag_dump_ramin(void)
+{
+    NV2AState *d = g_nv2a;
+    uint32_t sz, o, shown = 0;
+
+    if (!d)
+        return;
+
+    /* The separate RAMIN region scanned below is empty because the title never
+     * writes it. On hardware RAMIN is a window into framebuffer memory whose
+     * base the title publishes in NV_PFIFO_RAMHT (0x210), and every write to
+     * that register is already stored in pfifo.regs[] by the default case of
+     * the PFIFO write handler. Decoding it here is what could make the title's
+     * real DMA objects reachable -- the missing piece behind dma_resolve()
+     * guessing the colour surface base. Throwaway. */
+    {
+        uint32_t ramht = d->pfifo.regs[0x210];
+        uint32_t base  = (ramht & 0x000001F0u) << 12;
+        uint32_t vsize = (uint32_t)memory_region_size(d->vram);
+        uint32_t hh, inst, shown2 = 0;
+
+        fprintf(stderr, "[RAMHT] pfifo.regs[0x210]=0x%08X -> base=0x%X (vram %u MB)\n",
+                ramht, base, vsize / (1024u * 1024u));
+        if (ramht && base + 0x1000u <= vsize) {
+            const uint8_t *p = d->vram_ptr + base;
+
+            for (o = 0; o < 0x800u; o += 8u) {
+                memcpy(&hh, p + o, 4);
+                memcpy(&inst, p + o + 4, 4);
+                if (!hh)
+                    continue;
+                fprintf(stderr, "[RAMHT] entry %3u handle=0x%08X inst=0x%X\n",
+                        o / 8u, hh, inst & 0x1Fu);
+                if (++shown2 >= 24u)
+                    break;
+            }
+            if (!shown2)
+                fprintf(stderr, "[RAMHT] no entries at that base\n");
+        }
+    }
+
+    sz = (uint32_t)memory_region_size(&d->ramin);
+    for (o = 0; o + 12 <= sz; o += 4) {
+        DMAObject dm = nv_dma_load(d, o);
+
+        if (dm.dma_class == 0u || dm.dma_class == 0xFFFu)
+            continue;
+        if (dm.limit == 0u || dm.limit >= memory_region_size(d->vram))
+            continue;
+        if (dm.address >= memory_region_size(d->vram))
+            continue;
+        fprintf(stderr, "[RAMIN] handle 0x%-6X class=0x%X target=0x%X "
+                        "addr=0x%llX limit=0x%llX\n",
+                o, dm.dma_class, dm.dma_target,
+                (unsigned long long)dm.address,
+                (unsigned long long)dm.limit);
+        if (++shown >= 32)
+            break;
+    }
+    if (!shown)
+        fprintf(stderr, "[RAMIN] no plausible DMA objects in %u KB of RAMIN\n",
+                sz / 1024u);
+    fflush(stderr);
+}
+
 NV2AState *nv2a_get_state(void) {
     return g_nv2a;
 }
