@@ -318,13 +318,18 @@ static int pb_hdr_kind(uint32_t w)
  */
 #define PB_MIDX(m) ((((m) & 0x1FFCu) >> 2) & 0x7FFu)
 static uint64_t s_arity_one[32], s_arity_blk[32];
+static int s_rs_arity_trunc;
 
 static int pb_arity_on(void)
 {
     static int v = -1;
 
-    if (v < 0)
-        v = getenv("DAH_PB_ARITY") ? 1 : 0;
+    if (v < 0) {
+        const char *e = getenv("DAH_PB_ARITY");
+
+        v = e ? 1 : 0;
+        s_rs_arity_trunc = e && strcmp(e, "trunc") == 0;
+    }
     return v;
 }
 
@@ -1227,8 +1232,16 @@ void nv2a_pb_scan(uint32_t put_phys)
              * SET_ALPHA_FUNC. Stop, resync, and let the next kick start again. */
             if (pb_arity_check(method, count)) {
                 s_rs_arity++;
-                s_get = put, s_pend_left = 0;
-                break;
+                if (s_rs_arity_trunc) {
+                    /* Same detection, different action: trust the method, refuse
+                     * the span. The clobber lives at word 75 of a 109-word block,
+                     * so truncating to one parameter never reaches it, and the
+                     * walk keeps going instead of starving on a false positive. */
+                    count = 1;
+                } else {
+                    s_get = put, s_pend_left = 0;
+                    break;
+                }
             }
             s_pend_left = count;
             s_pend_i = 0;
