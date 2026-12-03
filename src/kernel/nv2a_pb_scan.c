@@ -319,6 +319,8 @@ static int pb_hdr_kind(uint32_t w)
 #define PB_MIDX(m) ((((m) & 0x1FFCu) >> 2) & 0x7FFu)
 static uint64_t s_arity_one[32], s_arity_blk[32];
 static int s_rs_arity_trunc;
+static int s_arity_mode_unknown;
+static unsigned s_arity_parses;
 
 static int pb_arity_on(void)
 {
@@ -329,6 +331,7 @@ static int pb_arity_on(void)
 
         v = e ? 1 : 0;
         s_rs_arity_trunc = e && strcmp(e, "trunc") == 0;
+        s_arity_mode_unknown = e && strcmp(e, "unknown") == 0;
     }
     return v;
 }
@@ -353,6 +356,28 @@ static int pb_arity_check(uint32_t method, uint32_t count)
 
     if (!pb_arity_on())
         return 0;
+    if (s_arity_mode_unknown) {
+        /* The stronger rule, and the one the evidence actually supports.
+         *
+         * The sequential parse covers the whole committed ring every 16 kicks, so
+         * the set of methods it has ever seen as headers is, for this title, the
+         * set of methods. The methods that produce clobbers -- 0x0198, 0x01D4,
+         * 0x01E8, 0x0204, 0x0244 -- appear in none of that: not as a block, not as
+         * a single word, never. A block opening on a method the title never emits
+         * is not a rare shape, it is not a method at all.
+         *
+         * The single/block split failed precisely because it needed positive
+         * evidence of single-word-ness, and these methods have none: unknown was
+         * treated as innocent. Here unknown is the finding.
+         *
+         * Warmup only: the first parse has seen nothing, so enforcing before it
+         * has run a few times would flag every block in the title.
+         */
+        if (count > 1 && s_arity_parses > 32u)
+            bad = !(s_arity_one[i] & bit) && !(s_arity_blk[i] & bit);
+        pb_arity_note(method, count);
+        return bad;
+    }
     if (count > 1)
         bad = (s_arity_one[i] & bit) && !(s_arity_blk[i] & bit);
     pb_arity_note(method, count);
@@ -759,6 +784,7 @@ static void pb_putprobe(uint32_t put)
         return;
     if ((++s_put_checked % 16u) != 1u)
         return;
+    s_arity_parses++;
 
     while (a < put && a < end && steps++ < 2000000u) {
         uint32_t w = *(const uint32_t *)(mem + (0x80000000u | a));
@@ -961,6 +987,43 @@ static unsigned s_lag_n, s_lag_ahead, s_lag_words, s_lag_worst;
  */
 static unsigned s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested;
 
+/* Are the "impossible" block headers actually impossible?
+ *
+ * The whole residual argument rests on 0x0194, 0x0210 and friends being
+ * single-word methods, so no producer could open a 109-word block on them. That
+ * has never been checked against the one thing that would settle it: whether the
+ * authoritative sequential parse ever sees those methods opened as blocks. If it
+ * does, the title emits them, the walk is reading them correctly, and the
+ * alpha_func oracle -- whose rule is "only 0x207 and 0x204 are legal" -- is
+ * measuring a legitimate write rather than a clobber.
+ */
+static void pb_arity_dump(void)
+{
+    static const uint32_t suspect[] = {
+        0x0194u, 0x0198u, 0x019Cu, 0x01A4u, 0x01B4u, 0x01D0u,
+        0x01D4u, 0x01E0u, 0x01E8u, 0x0204u, 0x0244u, 0x0324u
+    };
+    char buf[256];
+    size_t n = 0;
+    size_t i;
+
+    if (!pb_arity_on())
+        return;
+    for (i = 0; i < sizeof suspect / sizeof suspect[0]; i++) {
+        uint32_t ix = PB_MIDX(suspect[i]);
+        uint64_t bit = 1ull << (ix & 63u);
+        unsigned w = ix >> 6;
+
+        n += (size_t)snprintf(buf + n, sizeof buf - n, " %04X:%s%s",
+                              suspect[i],
+                              (s_arity_blk[w] & bit) ? "BLK" : "-",
+                              (s_arity_one[w] & bit) ? "one" : "");
+        if (n >= sizeof buf)
+            break;
+    }
+    fprintf(stderr, "  [ARITY] sequential parse says:%s\n", buf);
+}
+
 static void pb_lag_sample(uint32_t get, uint32_t put)
 {
     int ok;
@@ -979,7 +1042,7 @@ static void pb_lag_sample(uint32_t get, uint32_t put)
         if (avail > s_lag_worst)
             s_lag_worst = avail;
     }
-    if ((s_lag_n % 512u) == 0u)
+    if ((s_lag_n % 512u) == 0u) {
         fprintf(stderr, "  [LAG] %u kicks, %u ahead of PUT (%u%%), mean lag "
                         "%u bytes, worst %u | resync moved=%u escape=%u oob=%u "
                         "runaway=%u nested=%u flowbound=%u arity=%u\n",
@@ -987,7 +1050,10 @@ static void pb_lag_sample(uint32_t get, uint32_t put)
                 s_lag_n ? s_lag_ahead * 100u / s_lag_n : 0u,
                 s_lag_n ? s_lag_words / s_lag_n : 0u, s_lag_worst,
                 s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested,
-                s_rs_flowbound, s_rs_arity);}
+                s_rs_flowbound, s_rs_arity);
+        pb_arity_dump();
+    }
+}
 
 /* ---- DAH_PB_MARKGUARD: do not release D3D from a stale kick marker -----
  *
@@ -1232,7 +1298,7 @@ void nv2a_pb_scan(uint32_t put_phys)
              * SET_ALPHA_FUNC. Stop, resync, and let the next kick start again. */
             if (pb_arity_check(method, count)) {
                 s_rs_arity++;
-                if (s_rs_arity_trunc) {
+                if (s_rs_arity_trunc || s_arity_mode_unknown) {
                     /* Same detection, different action: trust the method, refuse
                      * the span. The clobber lives at word 75 of a 109-word block,
                      * so truncating to one parameter never reaches it, and the
