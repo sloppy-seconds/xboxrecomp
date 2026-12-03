@@ -692,7 +692,7 @@ static void pb_putprobe(uint32_t put)
     end = s_ring[0].end;
     if (put < a || put >= end)
         return;
-    if ((++s_put_checked % 64u) != 1u)
+    if ((++s_put_checked % 16u) != 1u)
         return;
 
     while (a < put && a < end && steps++ < 2000000u) {
@@ -735,7 +735,7 @@ static void pb_putprobe(uint32_t put)
     else
         s_put_unreach++;
 
-    if ((s_put_yes + s_put_no + s_put_unreach) % 32u == 0u)
+    if ((s_put_yes + s_put_no + s_put_unreach) % 8u == 0u)
         fprintf(stderr, "  [PB] PUT is a command boundary: %u yes, %u no, "
                         "%u unreachable\n", s_put_yes, s_put_no, s_put_unreach);
     fflush(stderr);
@@ -837,6 +837,16 @@ static int pb_lag_on(void)
 
 static unsigned s_lag_n, s_lag_ahead, s_lag_words, s_lag_worst;
 
+/* Which recovery path the walk took, counted separately.
+ *
+ * Runs are bimodal: a clean run takes a burst of ~20 bad targets at the same
+ * deterministic point a dirty one does, and then stops, while a dirty run keeps
+ * accumulating for the rest of the session. So what separates them is not
+ * whether phase is lost -- it always is -- but whether the walk re-converges.
+ * These say which of the four ways out of a lost phase each run actually used.
+ */
+static unsigned s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested;
+
 static void pb_lag_sample(uint32_t get, uint32_t put)
 {
     int ok;
@@ -857,10 +867,12 @@ static void pb_lag_sample(uint32_t get, uint32_t put)
     }
     if ((s_lag_n % 512u) == 0u)
         fprintf(stderr, "  [LAG] %u kicks, %u ahead of PUT (%u%%), mean lag "
-                        "%u bytes, worst %u\n",
+                        "%u bytes, worst %u | resync moved=%u escape=%u oob=%u "
+                        "runaway=%u nested=%u\n",
                 s_lag_n, s_lag_ahead,
                 s_lag_n ? s_lag_ahead * 100u / s_lag_n : 0u,
-                s_lag_n ? s_lag_words / s_lag_n : 0u, s_lag_worst);
+                s_lag_n ? s_lag_words / s_lag_n : 0u, s_lag_worst,
+                s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested);
 }
 
 /* ---- DAH_PB_MARKGUARD: do not release D3D from a stale kick marker -----
@@ -987,6 +999,7 @@ void nv2a_pb_scan(uint32_t put_phys)
                 s_get = g & PB_PHYS_MASK;
                 s_in_call = 0;
                 s_pend_left = 0;
+                s_rs_moved++;
                 s_pub = s_get;
                 walk_start = s_get;           /* new baseline for the PUT test */
                 continue;
@@ -1010,6 +1023,7 @@ void nv2a_pb_scan(uint32_t put_phys)
                             at, s_ring_lo, s_ring_hi);
             }
             s_get = put, s_pend_left = 0;
+            s_rs_escape++;
             break;
         }
 
@@ -1019,6 +1033,7 @@ void nv2a_pb_scan(uint32_t put_phys)
 
         if (s_get >= PB_RAM_BYTES) {
             s_get = put, s_pend_left = 0;
+            s_rs_oob++;
             break;
         }
         w = *(const uint32_t *)(mem + (0x80000000u | s_get));
@@ -1028,6 +1043,7 @@ void nv2a_pb_scan(uint32_t put_phys)
 
         if (++words > 0x400000u || unknown > 64) {
             s_get = put, s_pend_left = 0;                      /* lost sync, or runaway */
+            s_rs_runaway++;
             break;
         }
         s_get = (s_get + 4) & PB_PHYS_MASK;
@@ -1057,6 +1073,7 @@ void nv2a_pb_scan(uint32_t put_phys)
                  * and send the first RETURN to the wrong place. */
                 s_in_call = 0;
                 s_get = put, s_pend_left = 0;
+                s_rs_nested++;
                 break;
             }
             s_ret = s_get;
