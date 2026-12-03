@@ -514,6 +514,14 @@ static void note_texture_use(void)
  * report sorts s_unhandled and rebuilds the slots afterwards. */
 static uint16_t s_unhandled_slot[0x2000 / 4];
 
+/* Read by the scan to tell a recognised method from an unrecognised one: if
+ * this did not move across a header's parameters, the header named something
+ * real, which means the scan was in phase there. */
+uint32_t nv2a_pb_exec_unhandled_total(void)
+{
+    return s_gpu.unhandled_total;
+}
+
 static void note_unhandled(uint32_t method, uint32_t param)
 {
     uint16_t *slot = &s_unhandled_slot[(method & 0x1FFC) / 4];
@@ -906,6 +914,12 @@ static void surface_swizzle_update(void)
                            &s_swz_mx, &s_swz_my);
 }
 
+/* Per-access bound state, set once per batch (see put_pixel) and once per
+ * clear (see clear_surface). Declared here because both paths use it. */
+static uint32_t s_surf_va;          /* guest VA of surface row 0           */
+static uint32_t s_surf_len;         /* bytes in its allocation, 0 = unknown */
+static uint32_t s_pix_clipped;      /* writes dropped by the bound          */
+
 static void clear_surface(uint32_t param)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
@@ -931,13 +945,30 @@ static void clear_surface(uint32_t param)
         return;                            /* depth/stencil only */
     if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
         return;
+    uint32_t clear_len = 0;
     {
         uint32_t base = dma_resolve(s_gpu.color_offset);
+        extern uint32_t xbox_ContiguousBlockSize(uint32_t va);
+
         if (surface_write_refused(base,
                                   (s_gpu.clip_y + s_gpu.clip_h) * s_gpu.pitch,
                                   "clear"))
             return;
         s_gpu.color_base = base;
+        /* The allocation-extent bound the raster path has and this one did not.
+         * surface_write_refused() only rejects overlap with the loaded image,
+         * thread stacks and out-of-range addresses -- it will not notice a write
+         * landing in the title's live heap, which is where this crash ended up.
+         * The swizzle branch is the sharp case: its index runs to sw*sh, a
+         * quantity unrelated to the (clip_y+clip_h)*pitch estimate passed to the
+         * guard above, so clearing a swizzled target whole can write well past
+         * anything that guard looked at. 0 means untracked; those keep the old
+         * behaviour rather than blanking the screen. */
+        clear_len = xbox_ContiguousBlockSize(base);
+        /* Kill-switch for A/B: DAH_NO_CLEAR_BOUND=1 leaves clear_len at 0, which
+         * every bound below treats as untracked and skips. */
+        if (getenv("DAH_NO_CLEAR_BOUND"))
+            clear_len = 0;
     }
 
     surface_swizzle_update();
@@ -963,6 +994,11 @@ static void clear_surface(uint32_t param)
         for (y = y0; y < y1; y++)
             for (x = x0; x < x1; x++) {
                 size_t i = swizzle_deposit(x, s_swz_mx) | swizzle_deposit(y, s_swz_my);
+
+                if (clear_len && (i + 1) * (size_t)bpp > clear_len) {
+                    s_pix_clipped++;
+                    continue;
+                }
                 if (bpp == 4)
                     ((uint32_t *)base)[i] = s_gpu.clear_color;
                 else if (bpp == 2)
@@ -972,6 +1008,11 @@ static void clear_surface(uint32_t param)
     for (y = 0; y < s_gpu.clip_h; y++) {
         uint8_t *row = mem + s_gpu.color_base
                      + (size_t)(s_gpu.clip_y + y) * s_gpu.pitch;
+
+        if (clear_len && (size_t)(s_gpu.clip_y + y) * s_gpu.pitch >= clear_len) {
+            s_pix_clipped++;
+            break;
+        }
         if (bpp == 4) {
             uint32_t *p = (uint32_t *)row + s_gpu.clip_x;
             for (x = 0; x < s_gpu.clip_w; x++)
@@ -1451,6 +1492,63 @@ static inline size_t surface_index(int x, int y, uint8_t **row)
     return (size_t)x;
 }
 
+/* Is the current surface state usable as a raster destination at all?
+ *
+ * The clear path refuses unusable surfaces ("skipping clear on unusable
+ * surface va=0xFF040404 65289x65287 pitch=1542"). The raster path had no
+ * equivalent, so the same garbage reached put_pixel() and the executor
+ * painted ARGB over whatever guest RAM the bogus offset named -- in one
+ * capture, the title's live DSOUND voice list, which faulted the APU walk
+ * seconds later.
+ *
+ * The test is the one the hardware implies, and it is the same one the clear
+ * path applies: pitch is bytes per row, clip_w is pixels across, so a row
+ * cannot be shorter than clip_w * bpp. A desynced header fails this loudly
+ * (1542 bytes cannot hold 65289 4-byte pixels) while a narrowed clip does
+ * not: Burnout 3 draws text quads into a 250-pixel window of a 2560-pitch
+ * surface, and 2560 >= 250*4.
+ *
+ * Deliberately NOT pitch / clip_w as the pixel size -- surface_bpp() reads
+ * the format field first for exactly that reason. */
+/* Ablation switch for the containments.
+ *
+ * The header-mask fix and the allocation-extent bound are the two changes that
+ * moved the crash rate. Three other guards were added along the way and each was
+ * shown correct on its own merits -- but they have never been tested absent, so
+ * "the two fixes produced 6/6" would be unproven if one of them were quietly
+ * carrying weight. Flipping this off re-tests the behavioural fixes alone. */
+static int pb_no_contain(void)
+{
+    static int v = -1;
+
+    if (v < 0)
+        v = getenv("DAH_PB_NO_CONTAIN") || getenv("DAH_NC_USABLE");
+    return v;
+}
+
+static int surface_state_usable(uint32_t base, uint32_t bpp)
+{
+    static uint32_t last_bad;
+
+    if (bpp && s_gpu.pitch && s_gpu.clip_w && s_gpu.clip_h
+        && (uint64_t)s_gpu.pitch >= (uint64_t)s_gpu.clip_w * bpp)
+        return 1;
+    if (base != last_bad) {
+        last_bad = base;
+        fprintf(stderr,
+                "  [GPU] REFUSING to rasterise: unusable surface va=0x%08X "
+                "clip %u+%u %ux%u pitch=%u bpp=%u format=0x%08X\n"
+                "  [GPU]   a row cannot be shorter than the clipped row it "
+                "holds. Surface state this inconsistent is a pushbuffer "
+                "desync -- a pixel word taken for a method parameter. "
+                "Rasterising here paints over the title's own memory.\n",
+                base, s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h,
+                s_gpu.pitch, bpp, s_gpu.format);
+        fflush(stderr);
+    }
+    return 0;
+}
+
 static int surface_begin_batch(const uint8_t *mem)
 {
     uint32_t base = dma_resolve(s_gpu.color_offset);
@@ -1459,6 +1557,45 @@ static int surface_begin_batch(const uint8_t *mem)
 
     if (surface_hits_image(base, (s_gpu.clip_y + s_gpu.clip_h) * s_gpu.pitch))
         return 0;
+    if (!pb_no_contain() && !surface_state_usable(base, surface_bpp()))
+        return 0;
+    /* The allocation is the only bound that survives a desync.
+     *
+     * pitch, clip size and pixel size can all agree with one another while the
+     * buffer is a fraction of the size they imply -- that is exactly how this
+     * crash happened: pitch 1280, clip 640x480, bpp 2 is self-consistent, and
+     * the target held 153,600 bytes against a geometry needing 614,400.
+     * surface_state_usable() cannot see that, because every field it reads
+     * came from the same corrupted state; a check that reads only the corrupted
+     * state cannot detect that the state is corrupted.
+     *
+     * The contiguous block table is external to it. contig_take() already
+     * records each block's length and xbox_ContiguousBlockSize() walks back to
+     * it, so "how many bytes exist from here" is known -- it was simply never
+     * consulted here. */
+    {
+        extern uint32_t xbox_ContiguousBlockSize(uint32_t va);
+        uint32_t have = xbox_ContiguousBlockSize(base);
+        uint64_t need = (uint64_t)(s_gpu.clip_y + s_gpu.clip_h) * s_gpu.pitch;
+
+        s_surf_va  = base;
+        s_surf_len = have;
+
+        if (have && need > have) {
+            static uint32_t last_refused;
+            if (last_refused != base) {
+                last_refused = base;
+                fprintf(stderr, "  [GPU] REFUSING to rasterise: va=0x%08X needs "
+                                "%llu bytes, its allocation holds %u "
+                                "(clip %u+%u %ux%u pitch=%u bpp=%u)\n",
+                        base, (unsigned long long)need, have,
+                        s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h,
+                        s_gpu.pitch, surface_bpp());
+                fflush(stderr);
+            }
+            return 0;
+        }
+    }
     s_surface = (uint8_t *)mem + base;
     return 1;
 }
@@ -1513,6 +1650,72 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
     if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
         s_gpu.pixel_max = argb;
     xi = surface_index(x, y, &row);
+
+    /* Per-access bound, in the shape xemu applies everywhere: nv_dma_map()
+     * hands back a length and every access is checked against it --
+     * `assert(semaphore_offset < semaphore_dma_len)` at pgraph.c:2776,
+     * `assert(offset < report_dma_len)` at pgraph.c:3074. The batch check in
+     * surface_begin_batch() compares a geometry *estimate*, (clip_y+clip_h) *
+     * pitch, against the allocation, and an estimate is only as good as the
+     * clip: writes past clip_w, swizzle indexing, or a clip that shifts
+     * mid-draw all land beyond it. The residual crash wrote 3,844 bytes past a
+     * 307,200-byte allocation -- exactly the overrun a geometry estimate
+     * misses, and exactly what a per-access bound cannot miss.
+     *
+     * s_surf_len == 0 means the allocation is untracked (the framebuffer is not
+     * a contig_take block); there is nothing to bound against, so those
+     * surfaces keep only the batch check rather than failing closed and
+     * blanking the screen. */
+    if (s_surf_len) {
+        size_t bnd = (size_t)(bpp ? bpp : 1);
+        size_t off = (size_t)(row - s_surface) + xi * bnd;
+
+        if (off + bnd > s_surf_len) {
+            s_pix_clipped++;
+            if (s_pix_clipped <= 6u) {
+                fprintf(stderr, "  [GPU] clipped write past allocation: va=0x%08X "
+                                "off=%zu+%zu len=%u (base=0x%08X x=%d y=%d "
+                                "pitch=%u bpp=%u)\n",
+                        s_surf_va + (uint32_t)off, off, bnd, s_surf_len,
+                        s_surf_va, x, y, s_gpu.pitch, bpp);
+                fflush(stderr);
+            }
+            return;
+        }
+    }
+
+    /* DIAGNOSTIC (DAH_PIXWATCH=<guest VA>): name the draw whose pixel write
+     * lands on a chosen guest word. The watchpoint showed put_pixel writing a
+     * deferred-command-list node 667 times across six surviving runs, so the
+     * question is which surface and geometry put it there, and why the
+     * allocation-extent bound considered it legitimate. Rate-limited. */
+    {
+        static int pw = -1;
+        static uint32_t pw_va, pw_n;
+
+        if (pw < 0) {
+            const char *e = getenv("DAH_PIXWATCH");
+
+            pw = (e && *e) ? 1 : 0;
+            pw_va = (e && *e) ? (uint32_t)strtoul(e, NULL, 0) : 0u;
+        }
+        if (pw && pw_n < 12u) {
+            uintptr_t host = (uintptr_t)row + xi * (size_t)(bpp ? bpp : 1);
+            uint32_t gva = (uint32_t)((ptrdiff_t)host
+                                      - xbox_GetMemoryOffset());
+
+            if (gva == pw_va) {
+                pw_n++;
+                fprintf(stderr, "[PIXWATCH] write to 0x%08X from base=0x%08X "
+                                "offset=0x%08X x=%d y=%d pitch=%u fmt=0x%08X "
+                                "alloc=%u\n",
+                        gva, s_gpu.color_base, s_gpu.color_offset, x, y,
+                        s_gpu.pitch, s_gpu.format,
+                        xbox_ContiguousBlockSize(s_gpu.color_base));
+                fflush(stderr);
+            }
+        }
+    }
 
     /* Blending, with the GL factor set and equations the NV2A takes.
      *
@@ -4446,6 +4649,40 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE] color offset -> %08X%c", param, 10);
         s_gpu.color_offset = param;
         break;
+    case 0x0194: /* NV097_SET_CONTEXT_DMA_COLOR
+                  * The handle selecting the colour DMA object, whose frame and
+                  * limit are what turn SET_SURFACE_COLOR_OFFSET into an address.
+                  * dma_resolve() ignores it entirely today, so every surface base
+                  * this executor computes is a guess about the frame.
+                  *
+                  * Gated: claiming this case removes the method from the
+                  * unhandled path, so an ungated probe silently changes the
+                  * unhandled-method totals that other measurements read. */
+        {
+            static int probe = -1;
+            static uint32_t seen[8];
+            static unsigned n, total;
+            unsigned k;
+            int dup = 0;
+
+            if (probe < 0)
+                probe = getenv("DAH_DMA_PROBE") != NULL;
+            if (!probe) {
+                note_unhandled(method, param);   /* exactly as before the probe */
+                break;
+            }
+            total++;
+            for (k = 0; k < n; k++)
+                if (seen[k] == param)
+                    dup = 1;
+            if (!dup && n < 8) {
+                seen[n++] = param;
+                fprintf(stderr, "  [GPU] SET_CONTEXT_DMA_COLOR handle=0x%X "
+                                "(occurrence %u)\n", param, total);
+                fflush(stderr);
+            }
+            break;
+        }
     case NV097_SET_COLOR_CLEAR_VALUE:
         s_gpu.clear_color = param;
         break;
@@ -5021,6 +5258,16 @@ void nv2a_pb_exec_report(void)
             s_gpu.color_offset, s_gpu.pitch, s_gpu.clip_w, s_gpu.clip_h,
             s_gpu.clip_x, s_gpu.clip_y, s_gpu.clears,
             s_gpu.unhandled_total, s_unhandled_count);
+    {
+        /* Totals, not the capped per-event lines: the log saturates and an
+         * A/B measured on it is blind. */
+        extern unsigned nv2a_pb_scan_bad_targets(void);
+        extern unsigned nv2a_pb_scan_flow_follows(void);
+        fprintf(stderr, "[PB] totals: %u bad targets, %u flows followed, "
+                        "%u pixel writes clipped by the allocation bound\n",
+                nv2a_pb_scan_bad_targets(), nv2a_pb_scan_flow_follows(),
+                s_pix_clipped);
+    }
     fprintf(stderr, "[GPU] draws %u (%u with coordinates), %u indices;"
                     " x %.1f..%.1f  y %.1f..%.1f\n",
             s_gpu.draws, s_gpu.nonzero_draws, s_gpu.verts,
