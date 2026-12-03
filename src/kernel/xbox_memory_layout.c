@@ -4752,6 +4752,46 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
     return result;
 }
 
+/* The allocation containing `va`: its base and its size in bytes, or 0/0 when
+ * `va` is not in the window or not inside a recorded block.
+ *
+ * xbox_ContiguousBlockSize() answers "how much room is left from here", which
+ * is what bounding a write needs. This answers "which buffer is this address
+ * part of", which is what bounding a *walker* needs: the pushbuffer ring is one
+ * contiguous allocation, so its edges are a property of the buffer rather than
+ * a statistic about where PUT has been observed -- the distinction
+ * docs/apu-list-corruption.md spent seven detectors learning the hard way, and
+ * AGENTS.md rule 10. */
+int xbox_ContiguousBlockFor(uint32_t va, uint32_t *base, uint32_t *size)
+{
+    uint32_t page, first;
+    int found = 0;
+
+    if (base)
+        *base = 0;
+    if (size)
+        *size = 0;
+    if (va < XBOX_CONTIG_BASE
+            || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
+        return 0;
+    page = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
+    contig_lock();
+    if (g_contig_used[page] == 1) {
+        first = page;
+        while (first > 0 && !g_contig_len[first])
+            first--;
+        if (g_contig_len[first]) {
+            if (base)
+                *base = XBOX_CONTIG_BASE + first * CONTIG_PAGE;
+            if (size)
+                *size = g_contig_len[first] * CONTIG_PAGE;
+            found = 1;
+        }
+    }
+    contig_unlock();
+    return found;
+}
+
 /* High-water mark of the window: everything below it was, at some point,
  * memory a MmAllocateContiguousMemory call returned.
  *

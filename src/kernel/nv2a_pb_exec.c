@@ -5695,10 +5695,12 @@ void nv2a_pb_exec_report(void)
          * A/B measured on it is blind. */
         extern unsigned nv2a_pb_scan_bad_targets(void);
         extern unsigned nv2a_pb_scan_flow_follows(void);
+        extern unsigned nv2a_pb_scan_ring_escapes(void);
         fprintf(stderr, "[PB] totals: %u bad targets, %u flows followed, "
+                        "%u walks outside the ring, "
                         "%u pixel writes clipped by the allocation bound\n",
                 nv2a_pb_scan_bad_targets(), nv2a_pb_scan_flow_follows(),
-                s_pix_clipped);
+                nv2a_pb_scan_ring_escapes(), s_pix_clipped);
     }
     fprintf(stderr, "[GPU] draws %u (%u with coordinates), %u indices;"
                     " x %.1f..%.1f  y %.1f..%.1f\n",

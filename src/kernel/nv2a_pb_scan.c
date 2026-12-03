@@ -532,13 +532,13 @@ void nv2a_pb_resync(uint32_t get_phys)
     s_pub = s_get;
 }
 
-/* The ring's real extent, learned from the title's own DMA_PUT values.
+/* The observed PUT span. Now the *fallback* bound, used only when the ring's
+ * allocation is not known yet or the ring bound is being ablated away.
  *
  * The toolkit models no NV2A DMA memory object -- no SET_OBJECT, no
- * DMA_CONTEXT -- so the buffer's edges are not stated anywhere. But the title
- * states them by using them: every PUT it writes is inside the ring, so the
- * span of observed PUTs is a lower bound on the ring, and a walk that leaves
- * that span (with slack) is not reading the pushbuffer.
+ * DMA_CONTEXT -- so for a long time this looked like the only bound available.
+ * But the title states the ring's edges by using them: every PUT it writes is
+ * inside the ring, so the span of observed PUTs is a lower bound on it.
  *
  * This is the distinction the four stream-internal checks got wrong. Those tried
  * to tell a header from a float by looking at the word, which cannot work -- a
@@ -547,24 +547,98 @@ void nv2a_pb_resync(uint32_t get_phys)
  * uses? Measured bad scan addresses were 0x00AFA400, 0x00B70FF0 and
  * 0x00BA8FE4, all thread stacks, against a PUT span of 0x012F561C..0x014D7D94.
  *
- * Slack is one 64 KB block each way: the ring is at least as large as the
- * extremes suggest and allocation-aligned, and a tight bound would resync on a
- * PUT that had not yet reached the far end early in a run. */
+ * Slack is one 64 KB block each way: a tight bound would resync on a PUT that
+ * had not yet reached the far end early in a run. It is still a *learned* bound
+ * though, and measured as such it let the walk run 0x30000 bytes past the ring's
+ * real top. The allocation below is exact. */
 static uint32_t s_ring_lo = 0xFFFFFFFFu, s_ring_hi;
 static unsigned s_put_seen;
 
+/* The ring's real edges, from the allocator rather than from traffic.
+ *
+ * Every bound tried here before this was inferred from observed PUTs, and every
+ * one failed for the structural reason the sections above settled: a pushbuffer
+ * carries no phase marker, so a statistic about the traffic being checked
+ * cannot certify the traffic. The allocator states the ring instead of
+ * inferring it. The pushbuffer is a contiguous allocation, and `contig_take()`
+ * records every block's extent, so `xbox_ContiguousBlockFor(PUT)` names the
+ * buffer's base and top as a fact about the channel -- which is what AGENTS.md
+ * rule 10 asks for and what xemu gets for free from `dma_len`.
+ *
+ * Measured on a live run (`tools/contig_map.gdb`): the allocation holding every
+ * observed PUT is one 2 MB block at physical 0x012ED000, i.e. exactly the
+ * boundary the independent framer had derived from the title's end-of-lap JUMP
+ * to 0x012ED000. Two independent routes to the same edge.
+ *
+ * The obvious candidate was the channel's DMA object, which is where xemu reads
+ * `dma_len` from. Measured dead for this title: `tools/ramht_probe.gdb` finds
+ * the PRAMIN aperture (BAR0+0x700000, the region xemu allocates as RAMIN)
+ * entirely empty, and NV_PFIFO_RAMIN, NV_PFIFO_RAMHT and CACHE1_DMA_INSTANCE
+ * all read 0 in the register aperture -- the XDK never programs them, so there
+ * is no DMA object to load and no `dma_len` to copy. The USER area at
+ * BAR0+0x800040 is programmed and live, which is what proves the aperture is
+ * the right place to have looked.
+ *
+ * Plural because a title may submit from more than one command buffer; each
+ * entry is an allocation a PUT has actually been observed inside, which is the
+ * check that it is a real ring and not a block that happened to contain a
+ * value. */
+#define PB_RING_MAX 4
+#define PB_RING_MIN 0x10000u          /* a pushbuffer is not a page-sized block */
+static struct { uint32_t base, end; } s_ring[PB_RING_MAX];
+static unsigned s_ring_n;
+/* How often the walk was actually outside the ring. The per-event line prints
+ * once, so without this the bound looks inert: an A/B on the log count reads 1
+ * however much work it is doing -- the same capped-log trap that made an earlier
+ * A/B compare `grep -c 'bad target'` and see nothing. */
+static unsigned s_ring_escapes;
+
+unsigned nv2a_pb_scan_ring_escapes(void);
+unsigned nv2a_pb_scan_ring_escapes(void) { return s_ring_escapes; }
+
+int xbox_ContiguousBlockFor(uint32_t va, uint32_t *base, uint32_t *size);
+
 static void pb_ring_note(uint32_t put)
 {
+    uint32_t base = 0, size = 0;
+    unsigned k;
+
     if (put < s_ring_lo)
         s_ring_lo = put;
     if (put > s_ring_hi)
         s_ring_hi = put;
     if (s_put_seen < 8u)
         s_put_seen++;
+
+    if (pb_no_ringbound())
+        return;                       /* ablation arm: learned span only */
+    for (k = 0; k < s_ring_n; k++)
+        if (put >= s_ring[k].base && put < s_ring[k].end)
+            return;
+    if (s_ring_n >= PB_RING_MAX)
+        return;
+    if (!xbox_ContiguousBlockFor(0x80000000u | put, &base, &size)
+            || size < PB_RING_MIN)
+        return;
+    base &= 0x0FFFFFFFu;              /* physical, as the walk numbers addresses */
+    s_ring[s_ring_n].base = base;
+    s_ring[s_ring_n].end = base + size;
+    fprintf(stderr, "  [PB] ring #%u = 0x%08X..0x%08X (%u bytes: the contiguous "
+                    "allocation holding PUT 0x%08X)\n",
+            s_ring_n + 1, base, base + size, size, put);
+    s_ring_n++;
 }
 
 static int pb_in_ring(uint32_t a)
 {
+    unsigned k;
+
+    if (!pb_no_ringbound() && s_ring_n) {
+        for (k = 0; k < s_ring_n; k++)
+            if (a >= s_ring[k].base && a < s_ring[k].end)
+                return 1;
+        return 0;
+    }
     if (s_put_seen < 8u)                  /* not enough of the ring seen yet */
         return 1;
     return a >= (s_ring_lo & ~0xFFFFu) && a <= (s_ring_hi | 0xFFFFu);
@@ -658,11 +732,17 @@ void nv2a_pb_scan(uint32_t put_phys)
         at = s_get;
         if (!pb_no_ringbound() && !pb_in_ring(at)) {
             static int said;
+            s_ring_escapes++;
             if (!said) {
                 said = 1;
-                fprintf(stderr, "  [PB] walk left the ring at 0x%08X (PUT span "
-                                "0x%08X..0x%08X); resync\n",
-                        at, s_ring_lo, s_ring_hi);
+                if (s_ring_n)
+                    fprintf(stderr, "  [PB] walk left the ring at 0x%08X (ring "
+                                    "0x%08X..0x%08X); resync\n",
+                            at, s_ring[0].base, s_ring[0].end);
+                else
+                    fprintf(stderr, "  [PB] walk left the ring at 0x%08X (PUT span "
+                                    "0x%08X..0x%08X); resync\n",
+                            at, s_ring_lo, s_ring_hi);
             }
             s_get = put, s_pend_left = 0;
             break;

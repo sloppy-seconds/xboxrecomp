@@ -216,6 +216,10 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size);
 int xbox_ContiguousFree(uint32_t va);
 /* Bytes from va to the end of its block, 0 if va is not allocated. */
 uint32_t xbox_ContiguousBlockSize(uint32_t va);
+/* The allocation containing va: base and size in bytes, 0 if not allocated.
+ * Unlike the above this names the whole block, so a caller can bound a walk to
+ * a buffer whose start address it holds. */
+int xbox_ContiguousBlockFor(uint32_t va, uint32_t *base, uint32_t *size);
 /* High-water mark (never decreases) and current usage, in bytes. */
 uint32_t xbox_ContiguousAllocatedBytes(void);
 /* One byte per 4 KB page of the window, nonzero while the page is allocated
