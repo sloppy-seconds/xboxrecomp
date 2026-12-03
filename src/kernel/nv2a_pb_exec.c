@@ -5150,13 +5150,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * starts the slot at 0xFFFFFFFF) sees every test incomplete. Burnout
          * 3 culls its world with these, so the race's main view drew only
          * the sky while the cube-map passes, which do not test, drew it all.
-         * The report DMA object starts at physical 0 here, as D3D sets it. */
+         * The report DMA object starts at physical 0 here, as D3D sets it.
+         *
+         * DAH_REPORTLOG=1 prints every execution. The farm run ends with the
+         * title busy-polling D3DDevice_GetVisibilityTestResult at 100% CPU, and
+         * that poll only ends if something writes the done flag: either this
+         * never ran, or it wrote somewhere other than where the title is looking.
+         * Those two look identical from the outside and nothing like this from
+         * the inside.
+         */
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         uint32_t at = dma_resolve(param & 0x00FFFFFFu);
         uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
         memcpy(mem + at, &stamp, 8);
         memcpy(mem + at + 8, &s_gpu.zpass_count, 4);
         memset(mem + at + 12, 0, 4);
+        if (getenv("DAH_REPORTLOG")) {
+            static unsigned s_rep_n;
+
+            if (s_rep_n < 40u || (s_rep_n % 500u) == 0u)
+                fprintf(stderr, "  [REPORT] #%u param=%08X -> phys %08X"
+                                " zpass=%u\n",
+                        s_rep_n, param, at, s_gpu.zpass_count);
+            s_rep_n++;
+        }
         break;
     }
     case NV097_SET_BLEND_COLOR:
