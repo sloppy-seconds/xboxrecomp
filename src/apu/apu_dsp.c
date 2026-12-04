@@ -155,6 +155,46 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
     return (uint32_t *)(mcpx_apu_phys(page) + GP_DOORBELL_OFFSET);
 }
 
+/* THE EP'S BOOT MARKER: P:6 READS 0xCCCCCC ONCE ITS PROGRAM IS LOADED.
+ *
+ * DirectSound (XDK 5849) checks, on every pass of its deferred-command
+ * service (CMcpxAPU::ServiceDeferredCommandsLow, called from
+ * DirectSoundDoWork), that the word at EP program memory 6 (0xFE85A018, a
+ * pointer in its data) reads 0xCCCCCC. When it does not, it takes the EP
+ * for not running and reboots it: sequencer off (SECTL 0x07), EP registers
+ * rewritten, KeStallExecutionProcessor(10000), sequencer on. On hardware the
+ * EP loads its program by DMA and the check passes after the first boot.
+ * Here there is no EP and the GP/EP windows are plain RAM nothing writes,
+ * so the word stayed 0 and the reboot ran on every pass -- about 22 times a
+ * second in Destroy All Humans!, each a 10 ms busy-wait on the title's main
+ * thread with the sequencer stopped (the 5-20 ms silent spells
+ * apu_seq_hold_us() covers). The EP stays a stub either way; this only
+ * stops the title rebooting it. RECOMP_APU_EP_ALIVE=0 turns it off. */
+#define EP_BOOT_MARKER_VA   (0xFE800000u + 0x50000u + NV_PAPU_EPPMEM + 6u * 4u)
+#define EP_BOOT_MARKER      0x00CCCCCCu
+
+static void dsp_ep_alive(MCPXAPUState *d)
+{
+    static int on = -1;
+    volatile uint32_t *w;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_EP_ALIVE");
+        on = !(e && e[0] == '0');
+    }
+    if (!on)
+        return;
+    w = (volatile uint32_t *)(d->ram_ptr + EP_BOOT_MARKER_VA);
+    if (*w != EP_BOOT_MARKER) {
+        static unsigned shown;
+        if (shown++ < 3)
+            fprintf(stderr, "[APU] EP boot marker: P:6 was 0x%06X, set to"
+                            " 0x%06X (EP stub reads as booted)\n",
+                    *w, EP_BOOT_MARKER);
+        *w = EP_BOOT_MARKER;
+    }
+}
+
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
 {
     int i;
@@ -173,6 +213,7 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
             *slot = 0;
         }
     }
+    dsp_ep_alive(d);
     for (i = 0; i < s_dsp_ack_count; i++) {
         uint32_t *slot = (uint32_t *)(d->ram_ptr + s_dsp_ack[i]);
         if (*slot) {
