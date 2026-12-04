@@ -894,7 +894,41 @@ static int pb_modput_on(void)
 /* Words still to run from get forward to put, or 0 when there is nothing to do.
  * *ok is 0 when the ring is not known as one block and the caller must fall back
  * to the old heuristic. */
+static uint32_t pb_mod_avail_ex(uint32_t get, uint32_t put, int *ok, int halflap);
+
 static uint32_t pb_mod_avail(uint32_t get, uint32_t put, int *ok)
+{
+    return pb_mod_avail_ex(get, put, ok, 1);
+}
+
+/* The half-lap rule is wrong for the walk's own progress once the title has real
+ * back-pressure. It reads "more than half a ring to run" as "the walk is ahead of
+ * the producer". That was a fair bet while D3D_BlockOnTime was overridden and the
+ * title lapped the GPU at will. With an honest BlockOnTime the producer may
+ * legitimately be up to a whole ring ahead of a slow walk: D3D's MakeSpace only
+ * refuses to overwrite space the GPU has not consumed. The rule then answered
+ * "nothing to do" forever, and since DMA_GET is published as PUT after every
+ * pass, the title was told it had all been consumed. Measured on Destroy All
+ * Humans: walk 1.1 MB behind PUT in a 2 MB ring, zero escapes or runaways, the
+ * title polling a visibility report whose GET_REPORT the walk never ran
+ * (docs/session-log-2026-12-04.md, entries 21-22).
+ *
+ * The console's GPU just walks GET to PUT; full and empty are told apart by the
+ * producer never filling the ring. So the walk's progress test drops the
+ * half-lap clause. Flow targets keep it: a JUMP/CALL target far ahead of PUT
+ * really is stale. DAH_PB_HALFLAP=1 restores the old progress test for A/B. */
+static int pb_halflap_progress(void)
+{
+    static int v = -1;
+
+    if (v < 0) {
+        const char *e = getenv("DAH_PB_HALFLAP");
+        v = e && *e == '1';
+    }
+    return v;
+}
+
+static uint32_t pb_mod_avail_ex(uint32_t get, uint32_t put, int *ok, int halflap)
 {
     uint32_t rs = s_ring_size, avail;
 
@@ -909,7 +943,7 @@ static uint32_t pb_mod_avail(uint32_t get, uint32_t put, int *ok)
      * between here and put is last lap's bytes. A ring buffer distinguishes
      * full from empty the same way -- one slot is sacrificed to ambiguity. */
     *ok = 1;
-    return avail > rs / 2u ? 0u : avail;
+    return (halflap && avail > rs / 2u) ? 0u : avail;
 }
 
 /* Is a JUMP/CALL target inside what the producer has actually committed?
@@ -947,7 +981,7 @@ static int pb_at_put(uint32_t get, uint32_t put, uint32_t start)
 {
     if (pb_modput_on()) {
         int ok;
-        uint32_t avail = pb_mod_avail(get, put, &ok);
+        uint32_t avail = pb_mod_avail_ex(get, put, &ok, pb_halflap_progress());
 
         if (ok)
             return avail == 0u;
