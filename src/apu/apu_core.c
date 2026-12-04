@@ -1199,7 +1199,10 @@ static void se_frame(MCPXAPUState *d)
  * were digital zero -- heard as heavy crackle over everything. Holding
  * longer costs nothing audible while the device queue covers the wait, and
  * a wait past the queue is a host underrun, no worse than the silent slices
- * it replaces. RECOMP_APU_SEQ_HOLD_MS overrides (0-1000). */
+ * it replaces. RECOMP_APU_SEQ_HOLD_MS overrides (0-1000).
+ * Those 10 ms spells turned out to be DirectSound rebooting an EP it took for
+ * dead (KeStallExecutionProcessor(10000) between off and on); apu_dsp.c's EP
+ * boot marker stops that, and the hold stays as the margin. */
 #define APU_SEQ_HOLD_US_DEFAULT 50000
 
 static int64_t apu_seq_hold_us(void)
