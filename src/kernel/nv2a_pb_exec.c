@@ -37,7 +37,6 @@
 #if !defined(_WIN32)
 #include <pthread.h>              /* the raster worker pool */
 #include <unistd.h>               /* sysconf(_SC_NPROCESSORS_ONLN) */
-#include <sys/stat.h>             /* DAH_DRAWLOG gate: stat() on a touch file */
 #endif
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
@@ -466,51 +465,12 @@ static void dump_texture_bmp(uint32_t seq, int stage);
 #define TEX_DUMP_SEQ_BASE 1000u
 #define TEX_DUMP_SEQ_MAX  400u
 
-/* DAH_TEXDUMP_AT=0xADDR,0xADDR: dump these texture addresses whenever they are
- * bound, whether or not the first-use path ever noticed them.
- *
- * The marker quad at bbox 348,196 32x32 binds tex0=0x8395E800 / 0x8394D800, and
- * neither address appears in a 264-texture dump covering all four stages -- they
- * sit in a gap between 0x83945800 and 0x83962800. Every conclusion of the form
- * "no texture contains that colour" was drawn while blind to exactly these, so
- * the question has to be asked of the addresses the probe actually named rather
- * than of whatever the registration path happened to notice. */
-static void texdump_at_check(void)
-{
-    static uint32_t addrs[8];
-    static int counts[8];
-    static int init = -1, n;
-    int i;
-
-    if (init < 0) {
-        const char *e = getenv("DAH_TEXDUMP_AT");
-
-        init = 1;
-        if (e) {
-            char buf[256];
-            char *t;
-
-            strncpy(buf, e, sizeof buf - 1);
-            buf[sizeof buf - 1] = '\0';
-            for (t = strtok(buf, ","); t && n < 8; t = strtok(NULL, ","))
-                addrs[n++] = (uint32_t)strtoul(t, NULL, 0);
-        }
-    }
-    for (i = 0; i < n; i++) {
-        if (addrs[i] == s_gpu.texs[0].offset && counts[i] < 3) {
-            counts[i]++;
-            dump_texture_bmp((uint32_t)(900 + i * 10 + counts[i]), 0);
-        }
-    }
-}
-
 static void note_texture_use(void)
 {
     int i;
 
     if (!s_gpu.texs[0].valid)
         return;
-    texdump_at_check();
     for (i = 0; i < s_tex_use_count; i++) {
         if (s_tex_use[i].offset == s_gpu.texs[0].offset
          && s_tex_use[i].color  == s_gpu.texs[0].color) {
@@ -772,10 +732,8 @@ static void dump_surface_bmp(void)
     pad = (4 - (row_bytes & 3)) & 3;
     filesz = 54 + (row_bytes + pad) * h;
 
-    /* The flip goes in the name as well as the sequence number: the per-batch
-     * DAH_DRAWLOG=2 probe is indexed by flip, and a sequence-only name cannot
-     * tie a frame to the batches that produced it -- which is the whole point
-     * of asking "which draw put an Earth in a room that has no Earth in it". */
+    /* The flip goes in the name as well as the sequence number, so a dumped
+     * frame can be tied to other per-flip output. */
     snprintf(path, sizeof path, "%s%05d_f%06u.bmp", prefix, seq++, s_gpu.flips);
     f = fopen(path, "wb");
     if (!f)
@@ -977,38 +935,6 @@ static void surface_swizzle_update(void)
 static uint32_t s_surf_va;          /* guest VA of surface row 0           */
 static uint32_t s_surf_len;         /* bytes in its allocation, 0 = unknown */
 
-/* DAH_DRAWLOG=1: one line per flip, listing the distinct texture offsets that
- * frame actually rasterised with.
- *
- * The hanger-menu Earth appears between two consecutive frames with the room
- * pixel-identical either side of it, so it is a discrete draw rather than a fade
- * or a camera move -- the question is which texture started being used and when.
- *
- * Per-batch logging was tried first and is unusable: it printed thousands of
- * lines a frame, slowed the guest about fourfold, and the run never got past the
- * THQ logo. One line per flip costs almost nothing and answers the question. */
-static int s_dl_on = -1;
-#define DL_MAX_TEX 48
-static uint32_t s_dl_tex[DL_MAX_TEX];
-static int s_dl_tex_n;
-
-/* DAH_DRAWLOG=2: scene-level probe, one line per DRAWN BATCH, but only while a
- * touch file exists (DAH_DRAWLOG_GATE=path).
- *
- * The per-flip texture set above says which textures a frame used; it cannot say
- * which OBJECT submitted them, which is the question the hanger leak asks -- a
- * photoreal Earth appears in a room that has no Earth in it, and the answer is
- * either "the title really re-submitted that mesh" (guest state we reproduce
- * faithfully) or "our executor drew stale state" (our bug). Those two look
- * identical in a per-flip set and differ completely per batch: a batch carries
- * its own position array and texture bindings, so a (pos,tex) pair seen in both
- * the title screen and the hanger is the same mesh drawn twice.
- *
- * Per-batch logging un gated is unusable (fourfold slowdown, thousands of lines
- * per frame), so it is opened by a touch file and checked once per flip. */
-static int s_dl_batch;                  /* log batches this frame */
-static int s_dl_batch_want = -1;
-static const char *s_dl_gate;
 static uint32_t s_pix_clipped;      /* writes dropped by the bound          */
 
 static void clear_surface(uint32_t param)
@@ -1692,43 +1618,6 @@ static int surface_begin_batch(const uint8_t *mem)
             return 0;
         }
     }
-    if (s_dl_on) {
-        uint32_t t = s_gpu.texs[0].valid ? s_gpu.texs[0].offset : 0;
-        int k;
-
-        for (k = 0; k < s_dl_tex_n; k++)
-            if (s_dl_tex[k] == t)
-                break;
-        if (k == s_dl_tex_n && s_dl_tex_n < DL_MAX_TEX)
-            s_dl_tex[s_dl_tex_n++] = t;
-    }
-    if (s_dl_batch) {
-        static unsigned dl_tick;
-        int k;
-
-        /* The gate is checked per flip above, but a gated run renders at ~1 fps,
-         * so a flip may not come for seconds and the probe never stops. Re-check
-         * on a counter as well so the window actually bounds the output. Only
-         * the logging is gated -- falling through here would skip the s_surface
-         * assignment below and break rendering outright. */
-        if ((++dl_tick & 0xFFu) == 0) {
-            struct stat st_;
-
-            s_dl_batch = (stat(s_dl_gate, &st_) == 0);
-        }
-
-        if (s_dl_batch) {
-            fprintf(stderr, "[DRAW] f=%u fb=%08X pos=%08X/%u tex=",
-                    s_gpu.flips, base, s_gpu.attr[0].offset,
-                    s_gpu.attr[0].stride);
-            for (k = 0; k < 4; k++)
-                if (s_gpu.texs[k].valid)
-                    fprintf(stderr, "%s%08X", k ? "," : "",
-                            s_gpu.texs[k].offset);
-            fputs("\n", stderr);
-        }
-    }
-
     s_surface = (uint8_t *)mem + base;
     return 1;
 }
@@ -1814,39 +1703,6 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
                 fflush(stderr);
             }
             return;
-        }
-    }
-
-    /* DIAGNOSTIC (DAH_PIXWATCH=<guest VA>): name the draw whose pixel write
-     * lands on a chosen guest word. The watchpoint showed put_pixel writing a
-     * deferred-command-list node 667 times across six surviving runs, so the
-     * question is which surface and geometry put it there, and why the
-     * allocation-extent bound considered it legitimate. Rate-limited. */
-    {
-        static int pw = -1;
-        static uint32_t pw_va, pw_n;
-
-        if (pw < 0) {
-            const char *e = getenv("DAH_PIXWATCH");
-
-            pw = (e && *e) ? 1 : 0;
-            pw_va = (e && *e) ? (uint32_t)strtoul(e, NULL, 0) : 0u;
-        }
-        if (pw && pw_n < 12u) {
-            uintptr_t host = (uintptr_t)row + xi * (size_t)(bpp ? bpp : 1);
-            uint32_t gva = (uint32_t)((ptrdiff_t)host
-                                      - xbox_GetMemoryOffset());
-
-            if (gva == pw_va) {
-                pw_n++;
-                fprintf(stderr, "[PIXWATCH] write to 0x%08X from base=0x%08X "
-                                "offset=0x%08X x=%d y=%d pitch=%u fmt=0x%08X "
-                                "alloc=%u\n",
-                        gva, s_gpu.color_base, s_gpu.color_offset, x, y,
-                        s_gpu.pitch, s_gpu.format,
-                        xbox_ContiguousBlockSize(s_gpu.color_base));
-                fflush(stderr);
-            }
         }
     }
 
@@ -2532,24 +2388,6 @@ static void dump_surface_bmp(void);
  * the screen-space path does, whatever stale texture the stage still holds. */
 static int s_xf_no_tex;
 
-/* DAH_VTXPROBE=<gate file>: while the gate exists, log every SMALL triangle as
- * it is about to be rasterised.
- *
- * The destination-select marker is a ~20x20 sprite that xemu draws as orange and
- * green triangles and we draw as one flat orange square. Its art is in no bound
- * texture on any of the four stages (checked against 264 dumped textures), so it
- * is untextured geometry and the difference is in vertex/primitive state, not
- * textures. This logs the state that decides that: screen bbox, whether the batch
- * drew textured, which attribute texcoord_attr() settled on and whether it was
- * ever given an offset, and the three vertex colours that would produce a flat
- * fill. Gated by a touch file because "small triangles" is still thousands a
- * frame. */
-static int s_vtx_probe = -1;
-static int s_vtx_on;                    /* gate exists right now */
-static int s_vtx_red;                   /* only log reddish triangles */
-static float s_vtx_bx = -1, s_vtx_by = -1, s_vtx_br = 60.0f;  /* bbox filter */
-static const char *s_vtx_gate;
-
 /* Triangles bound for a back end: collected for the whole batch, handed over
  * in one draw() call by backend_flush(). Whatever feeds them -- the program
  * and fixed-function paths here, or the screen-space path below -- the back
@@ -2699,63 +2537,6 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
     textured = fetch_texcoord(i0, uv[0])
             && fetch_texcoord(i1, uv[1])
             && fetch_texcoord(i2, uv[2]);
-
-
-    if (s_vtx_probe < 0) {
-        s_vtx_gate = getenv("DAH_VTXPROBE");
-        s_vtx_red = getenv("DAH_VTXPROBE_RED") ? 1 : 0;
-        {
-            const char *b = getenv("DAH_VTXPROBE_BOX");
-
-            if (b)
-                sscanf(b, "%f,%f,%f", &s_vtx_bx, &s_vtx_by, &s_vtx_br);
-        }
-        /* "1" means always on, matching RECOMP_FB_DUMP_FLIPS. Timing a wall-clock
-         * gate onto the destination-select transition failed repeatedly -- runs
-         * reach the screen at different seconds -- so the probe is better driven
-         * by what it is looking for than by the clock. */
-        if (s_vtx_gate && strcmp(s_vtx_gate, "1") == 0) {
-            s_vtx_probe = 1;
-            s_vtx_on = 1;
-            s_vtx_gate = NULL;
-        } else {
-            s_vtx_probe = s_vtx_gate ? 1 : 0;
-        }
-    }
-    if (s_vtx_probe && s_vtx_gate) {
-        static unsigned vt2_tick;
-
-        if ((vt2_tick++ & 0xFFu) == 0)
-            s_vtx_on = 1;   /* re-checked by the xf path; see note there */
-    }
-    if (s_vtx_on) {
-        float mnx = fminf(p[0][0], fminf(p[1][0], p[2][0]));
-        float mxx = fmaxf(p[0][0], fmaxf(p[1][0], p[2][0]));
-        float mny = fminf(p[0][1], fminf(p[1][1], p[2][1]));
-        float mxy = fmaxf(p[0][1], fmaxf(p[1][1], p[2][1]));
-        const VertexAttr *tc = texcoord_attr();
-
-        if (mxx - mnx <= 64.0f && mxy - mny <= 64.0f
-            && (s_vtx_bx < 0
-                || (mnx >= s_vtx_bx - s_vtx_br && mxx <= s_vtx_bx + s_vtx_br
-                    && mny >= s_vtx_by - s_vtx_br && mxy <= s_vtx_by + s_vtx_br))) {
-            static unsigned n;
-            uint32_t k0 = vertex_color(i0);
-
-            /* Reddish = the square's rgb(253,60,0) shape in 0..1 floats. */
-            if (s_vtx_red && !((k0 & 0x00FF0000u) >> 16 > 150
-                               && (k0 & 0x0000FF00u) >> 8 < 130
-                               && (k0 & 0x000000FFu) < 90))
-                ;
-            else if (n++ < 4000)
-                fprintf(stderr, "[VTX] f=%u bbox=%.0f,%.0f %.0fx%.0f prim=%u idx=%u,%u,%u "
-                                "textured=%d tc=%d(%08X/%u) col0=%08X col1=%08X col2=%08X\n",
-                        s_gpu.flips, mnx, mny, mxx - mnx, mxy - mny, s_gpu.prim,
-                        i0, i1, i2, textured, (int)(tc - s_gpu.attr),
-                        tc->offset, tc->stride,
-                        k0, vertex_color(i1), vertex_color(i2));
-        }
-    }
 
     if (backend_draws() && backend_wants_batch(textured)) {   /* a back end rasterises */
         static int once1 = 0;
@@ -3662,76 +3443,6 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     if (T.maxy > (int)(s_gpu.clip_y + s_gpu.clip_h)) T.maxy = (int)(s_gpu.clip_y + s_gpu.clip_h);
     if (T.maxx > NV_ZBUF_W) T.maxx = NV_ZBUF_W;
     if (T.maxy > NV_ZBUF_H) T.maxy = NV_ZBUF_H;
-    if (s_vtx_probe < 0) {
-        s_vtx_gate = getenv("DAH_VTXPROBE");
-        s_vtx_red = getenv("DAH_VTXPROBE_RED") ? 1 : 0;
-        {
-            const char *b = getenv("DAH_VTXPROBE_BOX");
-
-            if (b)
-                sscanf(b, "%f,%f,%f", &s_vtx_bx, &s_vtx_by, &s_vtx_br);
-        }
-        if (s_vtx_gate && strcmp(s_vtx_gate, "1") == 0) {
-            s_vtx_probe = 1;
-            s_vtx_on = 1;
-            s_vtx_gate = NULL;
-        } else {
-            s_vtx_probe = s_vtx_gate ? 1 : 0;
-        }
-    }
-    if (s_vtx_probe) {
-        static unsigned vt_tick;
-
-        /* The re-check must live OUTSIDE the gate-exists flag or the first probe
-         * -- taken before the touch file exists -- switches the instrument off
-         * permanently. */
-        if ((vt_tick++ & 0xFFu) == 0) {
-            struct stat st_;
-
-            s_vtx_on = s_vtx_gate ? (stat(s_vtx_gate, &st_) == 0) : 1;
-        }
-    }
-    if (s_vtx_on && (T.maxx - T.minx) <= 64 && (T.maxy - T.miny) <= 64
-        && (s_vtx_bx < 0
-            || (T.minx >= s_vtx_bx - s_vtx_br && T.maxx <= s_vtx_bx + s_vtx_br
-                && T.miny >= s_vtx_by - s_vtx_br && T.maxy <= s_vtx_by + s_vtx_br))) {
-        const VertexAttr *tc = texcoord_attr();
-        uint32_t smp_ = 0;
-        int su_ = (int)((va->tex[0][0] + vb->tex[0][0] + vc->tex[0][0]) / 3.0f);
-        int sv_ = (int)((va->tex[0][1] + vb->tex[0][1] + vc->tex[0][1]) / 3.0f);
-
-        /* Clamp to this texture's own extent. The raster path wraps or clamps
-         * per the texture's wrap mode before sampling; passing a probe's raw
-         * texel coordinate straight through reads past the allocation and
-         * faults for real -- a run with this probe unclamped died at flip ~351
-         * with an out-of-bounds read on a 128x480 surface. */
-        if (su_ < 0) su_ = 0;
-        if (sv_ < 0) sv_ = 0;
-        if (s_gpu.texs[0].width && su_ >= (int)s_gpu.texs[0].width)
-            su_ = (int)s_gpu.texs[0].width - 1;
-        if (s_gpu.texs[0].height && sv_ >= (int)s_gpu.texs[0].height)
-            sv_ = (int)s_gpu.texs[0].height - 1;
-        if (!sample_texture((uint32_t)su_, (uint32_t)sv_, &smp_))
-            smp_ = 0xBADF00Du;   /* sample refused: texture invalid */
-
-        fprintf(stderr, "[VTX] f=%u bbox=%d,%d %dx%d tex=%d nontex=%d "
-                        "tc=%d(%08X/%u) tex0=%08X %ux%u fmt%02X "
-                        "uv=%.3f,%.3f|%.3f,%.3f|%.3f,%.3f d0=%.2f,%.2f,%.2f|%.2f,%.2f,%.2f|%.2f,%.2f,%.2f "
-                        "atest=%u func=%u ref=%u blend=%d cm=%08X smp=%08X\n",
-                s_gpu.flips, T.minx, T.miny, T.maxx - T.minx, T.maxy - T.miny,
-                T.textured, s_xf_no_tex, (int)(tc - s_gpu.attr),
-                tc->offset, tc->stride,
-                s_gpu.texs[0].offset, s_gpu.texs[0].width, s_gpu.texs[0].height,
-                s_gpu.texs[0].color,
-                va->tex[0][0], va->tex[0][1],
-                vb->tex[0][0], vb->tex[0][1],
-                vc->tex[0][0], vc->tex[0][1],
-                va->d0[0], va->d0[1], va->d0[2],
-                vb->d0[0], vb->d0[1], vb->d0[2],
-                vc->d0[0], vc->d0[1], vc->d0[2],
-                s_gpu.alpha_test, s_gpu.alpha_func, s_gpu.alpha_ref,
-                s_gpu.blend_enable, s_gpu.color_mask, smp_);
-    }
     if (T.minx >= T.maxx || T.miny >= T.maxy) {
         s_gpu.tris_skipped_offscreen++;
         s_gpu.xf_offscreen++;
@@ -4789,47 +4500,6 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
-    extern void nv2a_pb_scan_header(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
-    extern void nv2a_pb_scan_pos(uint32_t *, uint32_t *);
-    /* DAH_FUNCLOG=1 keeps a short ring of the calls it has seen so a suspect
-     * write can be read in context. A bogus NV097_SET_ALPHA_FUNC -- 0x00100B80,
-     * which is an offset and not a comparison -- is only diagnosable against its
-     * neighbours: whether a header was consumed as a parameter, or a count ran
-     * long, shows in the calls around it and not in the call itself. */
-    static struct { uint32_t subch, method, param, flip; } s_hist[24];
-    static unsigned s_hist_i, s_hist_tail;
-    static int s_hist_on = -1;
-
-    if (s_hist_on < 0)
-        s_hist_on = getenv("DAH_FUNCLOG") ? 1 : 0;
-    if (s_hist_on) {
-        /* The control measurement: how far the walk trails production, sampled
-         * evenly rather than only at a suspect write. Without it, "the walk was
-         * a megabyte behind when the bad write happened" cannot be told apart
-         * from "the walk is always a megabyte behind", and only the second of
-         * those makes the lag the cause rather than a bystander. */
-        static unsigned lag_n;
-
-        if ((++lag_n & 0x3FFu) == 0) {
-            extern void nv2a_pb_scan_pos(uint32_t *, uint32_t *);
-            uint32_t g_ = 0, p_ = 0;
-
-            nv2a_pb_scan_pos(&g_, &p_);
-            fprintf(stderr, "[LAG] get=%08X put=%08X behind=%u words\n",
-                    g_, p_, ((p_ - g_) & 0x0FFFFFFFu) / 4u);
-        }
-        if (s_hist_tail) {
-            fprintf(stderr, "[FUNC]   after  subch %u m 0x%04X p 0x%08X\n",
-                    subch, method, param);
-            if (--s_hist_tail == 0)
-                fprintf(stderr, "[FUNC]   -- end of suspect window --\n");
-        }
-        s_hist[s_hist_i % 24].subch = subch;
-        s_hist[s_hist_i % 24].method = method;
-        s_hist[s_hist_i % 24].param = param;
-        s_hist[s_hist_i % 24].flip = s_gpu.flips;
-        s_hist_i++;
-    }
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
@@ -4938,17 +4608,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (method == 0x0310 && subch == 5 && nv2a_pb_dma_walk()) {
         volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
 
-        /* Latching this latch releases D3D's fence wait, which hands the ring
-         * behind the marker back to the producer. Only make that promise for a
-         * marker inside what the producer has actually written -- see
-         * nv2a_pb_marker_fresh() in nv2a_pb_scan.c for why a stale one is
-         * reachable at all. Gated on DAH_PB_MARKGUARD. */
-        {
-            extern int nv2a_pb_marker_fresh(void);
-            if (!nv2a_pb_marker_fresh())
-                return;
-        }
-
         if (!r)
             return;
         if (!s_sem_va) {
@@ -5009,40 +4668,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE] color offset -> %08X%c", param, 10);
         s_gpu.color_offset = param;
         break;
-    case 0x0194: /* NV097_SET_CONTEXT_DMA_COLOR
-                  * The handle selecting the colour DMA object, whose frame and
-                  * limit are what turn SET_SURFACE_COLOR_OFFSET into an address.
-                  * dma_resolve() ignores it entirely today, so every surface base
-                  * this executor computes is a guess about the frame.
-                  *
-                  * Gated: claiming this case removes the method from the
-                  * unhandled path, so an ungated probe silently changes the
-                  * unhandled-method totals that other measurements read. */
-        {
-            static int probe = -1;
-            static uint32_t seen[8];
-            static unsigned n, total;
-            unsigned k;
-            int dup = 0;
-
-            if (probe < 0)
-                probe = getenv("DAH_DMA_PROBE") != NULL;
-            if (!probe) {
-                note_unhandled(method, param);   /* exactly as before the probe */
-                break;
-            }
-            total++;
-            for (k = 0; k < n; k++)
-                if (seen[k] == param)
-                    dup = 1;
-            if (!dup && n < 8) {
-                seen[n++] = param;
-                fprintf(stderr, "  [GPU] SET_CONTEXT_DMA_COLOR handle=0x%X "
-                                "(occurrence %u)\n", param, total);
-                fflush(stderr);
-            }
-            break;
-        }
+    case 0x0194: /* NV097_SET_CONTEXT_DMA_COLOR: not modelled; dma_resolve()
+                  * does not consult it. Counted as unhandled. */
+        note_unhandled(method, param);
+        break;
     case NV097_SET_COLOR_CLEAR_VALUE:
         s_gpu.clear_color = param;
         break;
@@ -5072,77 +4701,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case 0x0300: s_gpu.alpha_test = param; break;
     case 0x033C:
         s_gpu.alpha_func = param;
-        {
-            /* DAH_FUNCLOG=1: the destination-select screen is deterministic, yet
-             * alpha_func read 0x7B0217 in one run and 0x23D0E0E in another. A
-             * deterministic screen cannot produce a varying register, so either
-             * the game writes something wider than the 4-bit field and we are
-             * mis-shifting, or a parameter is being paired with the wrong method.
-             * Logging the writes themselves settles which. */
-            static int funclog = -1;
-
-            if (funclog < 0)
-                funclog = getenv("DAH_FUNCLOG") ? 1 : 0;
-            if (funclog) {
-                int bad = (param < 0x200 || param > 0x207);
-
-                fprintf(stderr, "[FUNC] f=%u 033C alpha_func <- %08X%s\n",
-                        s_gpu.flips, param, bad ? "  <-- NOT A COMPARISON" : "");
-                if (bad) {
-                    unsigned k, n = s_hist_i < 24 ? s_hist_i : 24;
-                    uint32_t hat = 0, hm = 0, hc = 0, hi = 0;
-
-                    nv2a_pb_scan_header(&hat, &hm, &hc, &hi);
-                    {
-                        uint32_t g_ = 0, p_ = 0;
-
-                        nv2a_pb_scan_pos(&g_, &p_);
-                        fprintf(stderr,
-                                "[FUNC]   walk get=%08X put=%08X (header is %d words behind get)\n",
-                                g_, p_,
-                                (int)((g_ - hat) / 4u));
-                    }
-                    fprintf(stderr,
-                            "[FUNC]   from header @%08X method %04X count %u (this is word %u)\n",
-                            hat, hm, hc, hi);
-
-                    /* The header and its first parameters, as raw words. A block
-                     * whose params read as a coherent run of state values is a
-                     * real block; one whose params read as float triples or index
-                     * ramps is a phantom header -- a data word that happened to
-                     * satisfy the header mask -- and the commands after it are
-                     * fiction. Only the bytes can say which. */
-                    {
-                        const uint8_t *mem_ = (const uint8_t *)xbox_GetMemoryOffset();
-                        uint32_t base_ = hat & 0x0FFFFFFFu;
-                        int k_;
-
-                        for (k_ = 0; k_ < 12; k_++) {
-                            uint32_t w_;
-
-                            memcpy(&w_, mem_ + base_ + (unsigned)k_ * 4u, 4u);
-                            fprintf(stderr, "[FUNC]   raw[%2d] @%08X = %08X\n",
-                                    k_, base_ + (unsigned)k_ * 4u, w_);
-                        }
-                    }
-
-                    for (k = 0; k < n; k++) {
-                        unsigned idx = (s_hist_i - n + k) % 24;
-
-                        fprintf(stderr, "[FUNC]   before subch %u m 0x%04X p 0x%08X (f=%u)\n",
-                                s_hist[idx].subch, s_hist[idx].method,
-                                s_hist[idx].param, s_hist[idx].flip);
-                    }
-                    s_hist_tail = 10;   /* print the calls that follow too */
-                }
-            }
-        }
         break;
     case 0x0340:
         s_gpu.alpha_ref = param;
-        if (getenv("DAH_FUNCLOG"))
-            fprintf(stderr, "[FUNC] f=%u 0340 alpha_ref  <- %08X\n",
-                    s_gpu.flips, param);
         break;
     case 0x02A4: s_gpu.fog_enable = param; break;
     case 0x02A8: s_gpu.fog_color = param; break;  /* R in bits 0-7 */
@@ -5307,29 +4868,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                          ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                          : s_gpu.flip_write + 1;
         s_gpu.flips++;
-        if (s_dl_on < 0) {
-            const char *dl = getenv("DAH_DRAWLOG");
-
-            s_dl_on = dl ? 1 : 0;
-            s_dl_batch_want = (dl && dl[0] == '2') ? 1 : 0;
-            s_dl_gate = getenv("DAH_DRAWLOG_GATE");
-            if (s_dl_batch_want && !s_dl_gate)
-                s_dl_batch_want = 0;
-        }
-        if (s_dl_batch_want) {
-            struct stat st_;
-
-            s_dl_batch = (stat(s_dl_gate, &st_) == 0);
-        }
-        if (s_dl_on) {
-            int k;
-
-            fputs("[FLTEX] ", stderr);
-            for (k = 0; k < s_dl_tex_n; k++)
-                fprintf(stderr, "%s%08X", k ? "," : "", s_dl_tex[k]);
-            fputc('\n', stderr);
-            s_dl_tex_n = 0;
-        }
         frame_trace_flip();
         return;
 
