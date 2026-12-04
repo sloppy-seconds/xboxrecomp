@@ -4609,21 +4609,6 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
     if (result) {
         g_contig_allocs++;
         contig_report("alloc", result, n);
-        /* DAH_CONTIG_LOG: the title sizes its whole heap by trial-contiguous-allocation, and the
-         * farm arena fails for want of ~3.7 MB, so what occupies the low RAM decides whether the
-         * level loads at all. Print every grant with a running total so the big consumers are
-         * identifiable instead of guessed at. Gated: this fires thousands of times. */
-        {
-            static int log_on = -1;
-            if (log_on < 0) log_on = getenv("DAH_CONTIG_LOG") != NULL;
-            if (log_on) {
-                static unsigned long long total_pages = 0;
-                total_pages += n;
-                fprintf(stderr, "[CLOG] %8u B -> %08X  (cum %6llu KB, %u allocs)\n", size, result,
-                        total_pages * (CONTIG_PAGE / 1024), g_contig_allocs);
-                fflush(stderr);
-            }
-        }
     } else {
         uint32_t best = 0, run = 0;
         for (q = 0; q < CONTIG_USABLE; q++) {
