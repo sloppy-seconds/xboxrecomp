@@ -76,6 +76,13 @@ typedef struct {
      * Zero when the batch has no fog. */
     uint32_t fog;               /* 0xAARRGGBB */
     float    u, v;              /* texels */
+    /* Per-stage texture coordinates (s, t, r, q) as the vertex stage produced
+     * them, s and t NORMALISED to 0..1 for every stage (linear textures, whose
+     * coordinates arrive in texels, are divided by their size here). Sample at
+     * (s/q, t/q) for PROJECT2D. u,v above are stage 0 only, in texels, and
+     * cannot serve stages 1-3: each stage has its own coordinates and its own
+     * texture size. Stages with no coordinates read (0, 0, 0, 1). */
+    float    tc[4][4];
 } Nv2aVertex;
 
 /* Render state as the title set it, in NV2A's own (OpenGL) enum values:

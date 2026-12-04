@@ -2428,6 +2428,23 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
     o->fog = pack_color(v->fog);
     o->u = v->tex[0][0] * su;
     o->v = v->tex[0][1] * sv;
+    {
+        int st;
+        for (st = 0; st < 4; st++) {
+            const Texture *t = &s_gpu.texs[st];
+            /* Swizzled-format coordinates are already normalised (that is
+             * what tex_size_from_format says); linear ones are texels. */
+            float nx = 1.0f, ny = 1.0f;
+            if (t->valid && !tex_size_from_format(t->color) && t->width && t->height) {
+                nx = 1.0f / (float)t->width;
+                ny = 1.0f / (float)t->height;
+            }
+            o->tc[st][0] = v->tex[st][0] * nx;
+            o->tc[st][1] = v->tex[st][1] * ny;
+            o->tc[st][2] = v->tex[st][2];
+            o->tc[st][3] = v->tex[st][3];
+        }
+    }
 }
 
 /* Copy one decoded texture stage into the back-end's plain description. */
@@ -2559,6 +2576,13 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
             o[k].fog = 0xFF000000u;
             o[k].u = textured ? uv[k][0] : 0.0f;
             o[k].v = textured ? uv[k][1] : 0.0f;
+            /* This path fetches stage 0's coordinates only, in texels. */
+            memset(o[k].tc, 0, sizeof o[k].tc);
+            o[k].tc[0][0] = textured && s_gpu.texs[0].width
+                          ? uv[k][0] / (float)s_gpu.texs[0].width : 0.0f;
+            o[k].tc[0][1] = textured && s_gpu.texs[0].height
+                          ? uv[k][1] / (float)s_gpu.texs[0].height : 0.0f;
+            o[k].tc[0][3] = o[k].tc[1][3] = o[k].tc[2][3] = o[k].tc[3][3] = 1.0f;
         }
         s_bcount += 3;
         return;
