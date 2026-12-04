@@ -5857,8 +5857,3 @@ void nv2a_pb_exec_report(void)
         s_unhandled_slot[(s_unhandled[i].method & 0x1FFC) / 4] = (uint16_t)(i + 1);
     fflush(stderr);
 }
-
-/* Flip counter, exposed for the store tracer's periodic flush
- * (recomp_store_trace.c). The fork has had this accessor all along; this tree
- * kept s_gpu internal. */
-uint32_t nv2a_pb_flips(void) { return s_gpu.flips; }

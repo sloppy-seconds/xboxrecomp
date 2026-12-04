@@ -28,20 +28,12 @@ set(KERNEL_SOURCES
     recomp_diff.c
     nv2a_pb_scan.c
     nv2a_pb_exec.c
-    # recomp_store_trace.c  TEMP-DISABLED
     nv2a_flip_hold.c
     nv2a_vsh_interp.c
     nv2a_combiner.c
 )
 
 add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
-
-# recomp_store_trace.c includes the lifted-code half of the tracer from
-# templates/runtime so the two cannot drift. Scoped to that one file: putting
-# templates/runtime on the target's include path shadows the generated
-# recomp_types.h for everything downstream and breaks the build at boot.
-set_source_files_properties(recomp_store_trace.c PROPERTIES
-    COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/../../templates/runtime")
 
 # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via
 # CMAKE_SOURCE_DIR, which is the consuming project's root under add_subdirectory().
