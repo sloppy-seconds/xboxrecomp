@@ -2411,6 +2411,24 @@ static Nv2aVertex *backend_slot(void)
     return &s_bverts[s_bcount];
 }
 
+static float fog_factor(float d);
+
+/* Combiner register `fog` for a back end, as the CPU rasteriser builds it
+ * (rasterize_triangle: fogc, vfog): rgb is the SET_FOG_COLOR constant and
+ * alpha is the fog FACTOR, computed from the vertex's fog coordinate with the
+ * title's fog mode and parameters (1 when fog is off). Until 12-04 this
+ * handed over the raw fog coordinate in all four channels, so a final
+ * combiner of fog.a * (v1 + r0) + (1 - fog.a) * fog.rgb pulled every fogged
+ * pixel toward black instead of toward the fog colour: distant hills drawn as
+ * a black band, and the whole scene darker and cooler than on the CPU path. */
+static uint32_t backend_fog(const Nv2aVshOutput *v)
+{
+    float f = fog_factor(v->fog[0]);
+    uint32_t c = s_gpu.fog_color;           /* R in bits 0-7, the reverse of ARGB */
+    uint32_t a = (uint32_t)(f * 255.0f + 0.5f);
+    return (a << 24) | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+}
+
 static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
 {
     float su = 1.0f, sv = 1.0f;
@@ -2425,7 +2443,7 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
     o->rhw = 1.0f / v->pos[3];
     o->diffuse = pack_color(v->d0);
     o->specular = pack_color(v->d1);
-    o->fog = pack_color(v->fog);
+    o->fog = backend_fog(v);
     o->u = v->tex[0][0] * su;
     o->v = v->tex[0][1] * sv;
     {

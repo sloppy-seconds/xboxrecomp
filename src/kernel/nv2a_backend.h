@@ -72,8 +72,9 @@ typedef struct {
      * then wrong -- on DAH that is the sun's specular on the station, which
      * simply never appears. Zero when the title supplied no specular channel. */
     uint32_t specular;          /* 0xAARRGGBB, combiner register v1 */
-    /* Fog factor as the rasteriser interpolated it, combiner register fog.
-     * Zero when the batch has no fog. */
+    /* Combiner register fog: rgb the SET_FOG_COLOR constant, alpha the fog
+     * factor from the title's fog mode and parameters (1 = unfogged, also when
+     * fog is off). Interpolate it like a colour. */
     uint32_t fog;               /* 0xAARRGGBB */
     float    u, v;              /* texels */
     /* Per-stage texture coordinates (s, t, r, q) as the vertex stage produced
