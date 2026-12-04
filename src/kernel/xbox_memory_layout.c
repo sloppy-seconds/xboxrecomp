@@ -811,42 +811,8 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
                              (uint32_t)(fault - (uintptr_t)g_ac97_page),
                              g_ac97_page, ac97_posix_rd, ac97_posix_wr);
 #endif
-    /* ==== DIAGNOSTIC / THROWAWAY ==== *
-     * Captured BEFORE the clear, because the byte is 0x02 for a moment on every
-     * successful reset and a probe that samples it afterwards can only ever
-     * report "cleared". Remove once answered. */
-    uint32_t ac97_o = (uint32_t)(fault - (uintptr_t)g_ac97_page);
-    int ac97_dep = ac97_o < AC97_TRAP_BYTES
-        ? (int)((unsigned char *)g_ac97_page)[ac97_o] : -1;
-    /* ==== end DIAGNOSTIC ==== */
     if (ok)
         ac97_clear_reset_bits((uint32_t)(fault - (uintptr_t)g_ac97_page));
-    /* ==== DIAGNOSTIC / THROWAWAY ==== *
-     * A confirmed livelock spun on guest 0xFEC0017B reading 0x02 while the same
-     * register read 0 on every other pass. The clear never failed, so a probe
-     * that only fires when the clear fails can never see it: the byte is 0x02
-     * for a moment on EVERY successful reset, between the emulated store and
-     * the clear, and the only question is who is allowed to be looking. Log
-     * every RR-setting write with the host thread, so a second thread reading
-     * inside this window shows up as an [RRRD] line on another tid directly
-     * after it. Remove once answered. */
-    {
-        extern unsigned long dah_host_tid(void);
-        static unsigned ac97_writes;
-        static unsigned ac97_rr;
-        if ((ac97_dep & AC97_RR) && ac97_rr++ < 200)
-            fprintf(stderr, "[AC97W] tid=%lu off=0x%03X ok=%d dep=%02X post=%02X RR\n",
-                dah_host_tid(), ac97_o, ok, ac97_dep & 0xFF,
-                ac97_o < AC97_TRAP_BYTES
-                    ? ((unsigned char *)g_ac97_page)[ac97_o] & 0xFF : 0xFFu);
-        else if (!(ac97_dep & AC97_RR) && ac97_writes++ < 40)
-            fprintf(stderr, "[AC97W] tid=%lu off=0x%03X ok=%d dep=%02X post=%02X\n",
-                dah_host_tid(), ac97_o, ok, ac97_dep & 0xFF,
-                ac97_o < AC97_TRAP_BYTES
-                    ? ((unsigned char *)g_ac97_page)[ac97_o] & 0xFF : 0xFFu);
-        fflush(stderr);
-    }
-    /* ==== end DIAGNOSTIC ==== */
     if (!via_kernel)
         mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
     __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
