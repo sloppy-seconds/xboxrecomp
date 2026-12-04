@@ -1187,10 +1187,36 @@ static void se_frame(MCPXAPUState *d)
  * 1,300 holes of one slice of digital zero per 330 s in Def Jam: Fight for
  * NY's opening scene. A sequencer that was rendering and reads off is now held
  * like a trapped front end -- no frame, a wait for the title's next SECTL write
- * -- for up to APU_SEQ_HOLD_US. One that stays off longer (the title stopped
+ * -- for up to apu_seq_hold_us(). One that stays off longer (the title stopped
  * it) gets lightweight frames as before, so the software mixer and the test
- * tone keep running, and is not held again until the VP has rendered. */
-#define APU_SEQ_HOLD_US 5000
+ * tone keep running, and is not held again until the VP has rendered.
+ *
+ * 5 ms was too short for Destroy All Humans! (XDK 5849, same routine): the
+ * recompiled routine restarts the sequencer 5-20 ms after stopping it
+ * (measured, 100 s farm run: of each 200 off spells, 140-190 lasted 5-10 ms,
+ * 10-60 lasted 10-20 ms, a few 20-40 ms, none under 5 ms). Every spell past
+ * the hold played as silence, so 12-85% of the 32-sample slices in the mix
+ * were digital zero -- heard as heavy crackle over everything. Holding
+ * longer costs nothing audible while the device queue covers the wait, and
+ * a wait past the queue is a host underrun, no worse than the silent slices
+ * it replaces. RECOMP_APU_SEQ_HOLD_MS overrides (0-1000). */
+#define APU_SEQ_HOLD_US_DEFAULT 50000
+
+static int64_t apu_seq_hold_us(void)
+{
+    static int64_t us = -1;
+    if (us < 0) {
+        const char *e = getenv("RECOMP_APU_SEQ_HOLD_MS");
+        us = APU_SEQ_HOLD_US_DEFAULT;
+        if (e && *e) {
+            long ms = strtol(e, NULL, 10);
+            if (ms < 0) ms = 0;
+            if (ms > 1000) ms = 1000;
+            us = (int64_t)ms * 1000;
+        }
+    }
+    return us;
+}
 
 int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
 {
@@ -1205,7 +1231,7 @@ int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
             d->seq_off = true;
             d->seq_off_us = now_us;
         }
-        if (now_us - d->seq_off_us < APU_SEQ_HOLD_US)
+        if (now_us - d->seq_off_us < apu_seq_hold_us())
             return APU_FRAME_HELD;
         d->seq_ran = false;
         return APU_FRAME_LIGHT;
