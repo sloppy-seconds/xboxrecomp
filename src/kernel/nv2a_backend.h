@@ -39,6 +39,13 @@ typedef struct {
     uint32_t pitch;             /* bytes per row */
     uint32_t bytes_per_pixel;   /* 2 or 4 */
     uint32_t aa_sx, aa_sy;      /* 1 or 2 each */
+    /* Origin of the clip rectangle, real pixels. width/height above are the
+     * clip's size, NOT the buffer's: a title narrows the clip to draw one HUD
+     * element into its back buffer, and vertices stay in whole-buffer pixels.
+     * A back end that sizes its target from width/height alone sees a new,
+     * tiny surface per HUD element and draws it off its edge. The buffer spans
+     * at least clip_x + width by clip_y + height; scissor to the clip. */
+    uint32_t clip_x, clip_y;
 } Nv2aSurface;
 
 /* A texture as the title programmed it. uv in Nv2aVertex are in texels. */
