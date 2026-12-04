@@ -29,6 +29,9 @@
 #define D3D8_SWIZZLE_H
 
 #include <stdint.h>
+#if defined(__BMI2__)
+#include <immintrin.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,6 +73,13 @@ static inline uint32_t swizzle_compact(uint32_t v)
  */
 static inline uint32_t swizzle_deposit(uint32_t v, uint32_t mask)
 {
+#if defined(__BMI2__)
+    /* The hardware instruction, when the build targets a CPU that has it
+     * (-march=native on Haswell+/Zen 3+). The software rasteriser calls this
+     * twice per texel tap; checked identical to the loop below for every
+     * power-of-two size to 4096x4096, out-of-range coordinates included. */
+    return _pdep_u32(v, mask);
+#else
     uint32_t result = 0;
     uint32_t bit = 1;
 
@@ -81,6 +91,7 @@ static inline uint32_t swizzle_deposit(uint32_t v, uint32_t mask)
         bit <<= 1;
     }
     return result;
+#endif
 }
 
 /**

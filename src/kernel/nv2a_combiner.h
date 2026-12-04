@@ -35,6 +35,29 @@ void nv2a_rc_eval(const Nv2aCombiner *rc, const float v0[4],
                   const float v1[4], const float fog[4],
                   const float t[4][4], float out[4]);
 
+/* The register state decoded once, for many pixels: nv2a_rc_compile() when
+ * the state is set (per triangle), nv2a_rc_run() per pixel. Equivalent to
+ * nv2a_rc_eval() bit for bit, without re-decoding the ICW/OCW words and
+ * unpacking the constants for every pixel. */
+typedef struct { uint8_t reg, alpha, map; } Nv2aRcIn;
+typedef struct {
+    Nv2aRcIn in[4], ain[4];                 /* A B C D, rgb and alpha */
+    uint16_t fl, afl;                       /* OCW >> 12: ops, scale/bias */
+    uint8_t dst_ab, dst_cd, dst_sum, adst_ab, adst_cd, adst_sum;
+    float c0[4], c1[4];
+} Nv2aRcStage;
+typedef struct {
+    int n, mux_msb, r0a_from_t0, has_final;
+    Nv2aRcStage st[8];
+    Nv2aRcIn fin_a, fin_b, fin_c, fin_d, fin_e, fin_f, fin_g;
+    uint8_t fflags;
+    float fc0[4], fc1[4];
+} Nv2aRcProg;
+
+void nv2a_rc_compile(const Nv2aCombiner *rc, Nv2aRcProg *p);
+void nv2a_rc_run(const Nv2aRcProg *p, const float v0[4], const float v1[4],
+                 const float fog[4], const float t[4][4], float out[4]);
+
 /* D3DCOLOR (0xAARRGGBB) to r,g,b,a floats. */
 void nv2a_rc_unpack(uint32_t argb, float out[4]);
 

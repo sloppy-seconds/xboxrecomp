@@ -3166,8 +3166,13 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
     const float *a = T->a, *b = T->b, *c = T->c;
     const Nv2aVshOutput *va = T->va, *vb = T->vb, *vc = T->vc;
     int x, y, k, bilinear, aniso;
+    Nv2aRcProg rcp;
 
     tex_filter_config(&bilinear, &aniso);
+    /* The combiner state is fixed for the whole triangle: decode it once
+     * here, not per pixel (nv2a_combiner.h). */
+    if (T->use_rc)
+        nv2a_rc_compile(&s_gpu.rc, &rcp);
     for (y = y0; y < T->maxy; y += step) {
         for (x = T->minx; x < T->maxx; x++) {
             float px = (float)x + 0.5f, py = (float)y + 0.5f;
@@ -3226,8 +3231,8 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                         }
                         if (!keep)
                             continue;
-                        nv2a_rc_eval(&s_gpu.rc, col, d1, fog,
-                                     (const float (*)[4])t, out);
+                        nv2a_rc_run(&rcp, col, d1, fog,
+                                    (const float (*)[4])t, out);
                         if (s_gpu.alpha_test && !alpha_test_pass(out[3]))
                             continue;
                         argb = pack_color(out);
