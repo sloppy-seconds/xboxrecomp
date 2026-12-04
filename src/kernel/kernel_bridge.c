@@ -2258,13 +2258,6 @@ static void bridge_NtWaitForSingleObjectEx(void)
                 (unsigned long)GetCurrentThreadId(), (unsigned)STACK_ARG(0),
                 (void *)handle);
         fflush(stderr);
-        /* THROWAWAY diagnostic hook: flag that the stream thread is parked.
-         * Weak so the toolkit builds without the emulator's probe module. */
-        {
-            extern void dah_gate_mark_parked(void) __attribute__((weak));
-            if (dah_gate_mark_parked && (unsigned)STACK_ARG(0) == 0x48000002u)
-                dah_gate_mark_parked();
-        }
     }
 
     if (bridge_run_io_apcs(alertable, wait_mode))
@@ -2280,12 +2273,6 @@ static void bridge_NtWaitForSingleObjectEx(void)
                 (void *)handle, (unsigned)g_eax,
                 (unsigned long long)GetTickCount64() - t0);
         fflush(stderr);
-        /* THROWAWAY: the stream thread is no longer parked. */
-        {
-            extern void dah_gate_clear_parked(void) __attribute__((weak));
-            if (dah_gate_clear_parked && (unsigned)STACK_ARG(0) == 0x48000002u)
-                dah_gate_clear_parked();
-        }
     }
 }
 
@@ -11058,34 +11045,6 @@ static void kernel_thunk_dispatch(void)
         xbox_GuestCpuAcquire();
 }
 
-/* THROWAWAY: periodic per-ordinal histogram of kernel calls. The point is a diff
- * between two runs: a path that crashes and a path that survives the same level
- * load. An ordinal the game stops calling, or calls far more often, marks where
- * the two paths diverged -- which is what "the emulator returned an error and the
- * title took a cleanup branch" would look like in aggregate. DAH_KSTAT=1. */
-static void kernel_stats_dump_if_due(void)
-{
-    static DWORD next = 0;
-    static int shown_hdr = 0;
-    DWORD now = GetTickCount();
-    int o;
-
-    if (!getenv("DAH_KSTAT") || (next && (int)(now - next) < 0))
-        return;
-    next = now + 10000;
-    if (!shown_hdr) {
-        shown_hdr = 1;
-        fprintf(stderr, "  [KSTAT] cadence 10s, per-ordinal call counts\n");
-    }
-    fprintf(stderr, "  [KSTAT] t=%lu total=%lld\n", (unsigned long)now,
-            g_kernel_call_count);
-    for (o = 0; o < XBOX_KERNEL_THUNK_TABLE_SIZE; o++) {
-        if (g_ordinal_calls[o])
-            fprintf(stderr, "  [KSTAT] ord %d = %llu\n", o, g_ordinal_calls[o]);
-    }
-    fflush(stderr);
-}
-
 static void kernel_thunk_dispatch_body(void)
 {
     int slot = g_kernel_dispatch_slot;
@@ -11111,7 +11070,6 @@ static void kernel_thunk_dispatch_body(void)
     g_kernel_call_count++;
     if (ordinal < XBOX_KERNEL_THUNK_TABLE_SIZE)
         g_ordinal_calls[ordinal]++;
-    kernel_stats_dump_if_due();
 
     if (KERNEL_LOG_ON()) {
         /* The guest return address sits at the top of the guest stack: the
