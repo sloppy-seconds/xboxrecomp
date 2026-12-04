@@ -2080,6 +2080,26 @@ static void bridge_KeSetEvent(void)
         g_eax = 0;
 }
 
+/* KeSetEvent from host code: what a guest interrupt handler's KeSetEvent would
+ * do, for a runtime that models the handler's effect rather than running it
+ * (D3D's software method 5, nv2a_backend.h). Same object resolution as the
+ * bridge above. Returns 1 if an event was found and set. */
+int xbox_KeSetGuestEvent(uint32_t guest_va)
+{
+    int type;
+    HANDLE h = ke_guest_event(guest_va, &type);
+
+    if (h) {
+        BRIDGE_MEM32(guest_va + 4) = 1;
+        SetEvent(h);
+        return 1;
+    }
+    h = ke_shadow_lookup(guest_va);
+    if (!h)
+        h = bridge_resolve_handle(guest_va);
+    return h && SetEvent(h);
+}
+
 /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
 static void bridge_KeWaitForSingleObject(void)
 {
@@ -7797,6 +7817,40 @@ static void ke_shadow_remove(uint32_t guest_va)
  * once now blocks until the event is set, and on a title whose setter the
  * runtime does not model yet (a GPU interrupt, say) that turns a spin into a
  * hang. Turn it on for a title that waits on events it built itself. */
+/* Per-event opt-in, for a project that models the setter of some title-built
+ * events but not others. All-or-nothing RECOMP_TITLE_KEVENTS=1 turns every such
+ * wait into a real block, including ones whose setter is still missing (in
+ * Destroy All Humans, D3D's vblank event, which the vblank DPC sets): those
+ * become hangs. xbox_KeTitleEventAllow() names one event whose setter exists. */
+#define KE_TITLE_ALLOW_MAX 8
+static volatile uint32_t g_ke_title_allow[KE_TITLE_ALLOW_MAX];
+
+void xbox_KeTitleEventAllow(uint32_t guest_va)
+{
+    int i;
+
+    for (i = 0; i < KE_TITLE_ALLOW_MAX; i++) {
+        if (g_ke_title_allow[i] == guest_va)
+            return;
+        if (!g_ke_title_allow[i]) {
+            g_ke_title_allow[i] = guest_va;
+            fprintf(stderr, "  [KERNEL] title-built event 0x%08X: shadowed on"
+                    " first use\n", guest_va);
+            return;
+        }
+    }
+}
+
+static int ke_title_allowed(uint32_t guest_va)
+{
+    int i;
+
+    for (i = 0; i < KE_TITLE_ALLOW_MAX && g_ke_title_allow[i]; i++)
+        if (g_ke_title_allow[i] == guest_va)
+            return 1;
+    return 0;
+}
+
 static HANDLE ke_guest_event(uint32_t guest_va, int *type)
 {
     static int enabled = -1;
@@ -7807,7 +7861,7 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
         const char *e = getenv("RECOMP_TITLE_KEVENTS");
         enabled = e && *e == '1';
     }
-    if (!enabled)
+    if (!enabled && !ke_title_allowed(guest_va))
         return NULL;
     if (guest_va < 0x10000u || (guest_va & 3u))
         return NULL;

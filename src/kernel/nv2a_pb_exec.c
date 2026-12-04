@@ -394,6 +394,13 @@ void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
  * fence word, whichever way this project named it" has to try both. */
 uint32_t nv2a_pb_semaphore_target(void) { return s_sem_va; }
 
+/* D3D software methods (non-zero NO_OPERATION); see nv2a_backend.h. */
+static void (*volatile s_swmethod_hook)(uint32_t subch, uint32_t param);
+void nv2a_pb_set_swmethod_hook(void (*fn)(uint32_t, uint32_t))
+{
+    s_swmethod_hook = fn;
+}
+
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
  * them in. */
@@ -5167,8 +5174,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         memset(mem + at + 12, 0, 4);
         if (getenv("DAH_REPORTLOG")) {
             static unsigned s_rep_n;
+            static int all = -1;               /* DAH_REPORTLOG=2: every one */
 
-            if (s_rep_n < 40u || (s_rep_n % 500u) == 0u)
+            if (all < 0) all = getenv("DAH_REPORTLOG")[0] == '2';
+            if (all || s_rep_n < 40u || (s_rep_n % 500u) == 0u)
                 fprintf(stderr, "  [REPORT] #%u param=%08X -> phys %08X"
                                 " zpass=%u\n",
                         s_rep_n, param, at, s_gpu.zpass_count);
@@ -5259,7 +5268,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case NV097_NO_OPERATION:
         /* Non-zero, it is one of D3D's software methods, which the GPU traps
          * to D3D's interrupt handler on the console. Only the swap's interval
-         * matters here (nv2a_flip_hold.h); the rest stays a no-op. */
+         * matters here (nv2a_flip_hold.h); the rest go to the project's
+         * software-method hook, if it set one (nv2a_backend.h). */
+        if (param && s_swmethod_hook)
+            s_swmethod_hook(subch, param);
         if (!nv2a_pb_exec_flip_pacing()) {
             if (!imm_vertex_method(method, param))
                 note_unhandled(method, param);   /* as before the hold */

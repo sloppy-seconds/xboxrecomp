@@ -169,4 +169,26 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 
+/* D3D's software methods: a NV097_NO_OPERATION with a non-zero parameter.
+ *
+ * On the console PGRAPH traps such a NOP, raises its notify interrupt, and
+ * D3D's ServiceGrInterrupt runs software method (param & 0x1F) with data
+ * (param >> 5), all before PFIFO pulls the next command. Method 5 is the one
+ * that matters for progress: D3D_BlockOnTime, finding the GPU more than 8 KB
+ * behind its fence, patches a NOP(5) into the pushbuffer at the fence and
+ * sleeps on an event (device+0x1DCC in XDK 5849) that the method-5 handler
+ * sets. Nothing raised it here, so that sleep never ended.
+ *
+ * The hook is called on the executor's thread when it reaches the NOP, i.e.
+ * once everything before it has executed and its semaphore releases have
+ * landed -- the same point the console's trap fires. It is the project's to
+ * do what the handler would (for method 5: set the event), because the
+ * event's address is title data. NULL (the default) leaves the NOP inert.
+ *
+ * ponytail: models the handler's effect, not the interrupt. Raising the real
+ * PGRAPH interrupt needs guest stores to PGRAPH_INTR/PGRAPH_FIFO to land in
+ * the backing store, which the POSIX register trap does not do. */
+typedef void (*nv2a_swmethod_hook_fn)(uint32_t subch, uint32_t param);
+void nv2a_pb_set_swmethod_hook(nv2a_swmethod_hook_fn fn);
+
 #endif /* NV2A_BACKEND_H */
