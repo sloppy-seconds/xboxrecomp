@@ -3672,15 +3672,55 @@ static void xf_set_viewport(void)
     s_xf_o[2] = of[2];
 }
 
+/* Post-transform cache, as the hardware has: an indexed mesh names most
+ * vertices several times, and within one batch the attributes, constants and
+ * program are fixed, so the same index always transforms to the same output.
+ * Keyed by index, valid for one batch (generation tag). Not used when the
+ * program may write its own constants (CXT_WRITE), where results depend on
+ * order. RECOMP_VSH_NOCACHE=1 turns it off. */
+#define XF_CACHE_BITS 12
+static uint32_t s_xfc_idx[1u << XF_CACHE_BITS], s_xfc_pos[1u << XF_CACHE_BITS];
+static uint32_t s_xfc_gen[1u << XF_CACHE_BITS], s_xfc_g;
+static unsigned long long s_xfc_hits, s_xfc_runs;
+
 static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
+    static int nocache = -1;
+    int use_cache;
 
+    if (nocache < 0)
+        nocache = getenv("RECOMP_VSH_NOCACHE") != NULL;
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
-    for (i = 0; i < n; i++)
-        if (!transform_vertex(s_gpu.idx[i], &s_xf[i]))
+    use_cache = !nocache && !nv2a_vsh_cxt_write();
+    if (use_cache && ++s_xfc_g == 0) {
+        memset(s_xfc_gen, 0, sizeof s_xfc_gen);
+        s_xfc_g = 1;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t ix = s_gpu.idx[i];
+        if (use_cache) {
+            uint32_t k = (ix * 2654435761u) >> (32 - XF_CACHE_BITS);
+            if (s_xfc_gen[k] == s_xfc_g && s_xfc_idx[k] == ix) {
+                s_xf[i] = s_xf[s_xfc_pos[k]];
+                s_xfc_hits++;
+                continue;
+            }
+            s_xfc_gen[k] = s_xfc_g; s_xfc_idx[k] = ix; s_xfc_pos[k] = i;
+        }
+        s_xfc_runs++;
+        if (!transform_vertex(ix, &s_xf[i]))
             return;                                    /* no program loaded */
+    }
+    {
+        static unsigned long long next = 1000000ull;
+        if (s_xfc_runs + s_xfc_hits >= next) {
+            next *= 4;
+            fprintf(stderr, "[XF] post-transform cache: %llu hits / %llu runs\n",
+                    s_xfc_hits, s_xfc_runs);
+        }
+    }
     xf_set_viewport();
     {
         const VertexAttr *tc = texcoord_attr();
