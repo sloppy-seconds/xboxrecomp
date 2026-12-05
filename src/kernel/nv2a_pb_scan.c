@@ -643,19 +643,31 @@ static uint32_t pb_mod_avail_ex(uint32_t get, uint32_t put, int *ok, int halflap
  */
 static unsigned s_rs_flowbound;
 
-static int pb_flow_allowed(uint32_t target, uint32_t put)
+static int pb_flow_allowed(uint32_t at, uint32_t target, uint32_t put)
 {
-    int ok;
-    uint32_t avail;
+    uint32_t rs = s_ring_size, base, end;
 
-    if (!pb_modput_on() || !s_ring_n || put == 0)
+    if (!pb_modput_on() || !s_ring_n || put == 0 || !rs)
         return 1;
-    avail = pb_mod_avail(target, put, &ok);
-    if (!ok)
-        return 1;
-    if (avail == 0u)
-        s_rs_flowbound++;
-    return avail != 0u;
+    base = s_ring[0].base; end = s_ring[0].end;
+    if (at < base || at >= end || target < base || target >= end
+            || put < base || put >= end)
+        return 1;           /* inside a call to a buffer outside the ring */
+    /* Legitimate iff the target lies between the flow word and PUT, going
+     * forward round the ring: that is the span the producer has committed and
+     * the walk has not yet run. A target past PUT is last lap's bytes.
+     *
+     * This replaces a test on the target's distance to PUT alone, with the
+     * half-lap rule ("more than half a ring to run means stale"). Both halves of
+     * that were wrong for D3D's own wrap JUMP to the ring start, and either one
+     * parked the walk one word past the JUMP for good -- the fence stopped, and
+     * the title spun in D3DDevice_GetVisibilityTestResult (Destroy All Humans,
+     * live gdb 2026-12-05, frozen twice at the objectives menu):
+     *   - PUT exactly at the ring start: distance 0, read as "nothing there";
+     *   - PUT 1.28 MB past it in the 2 MB ring: over half a lap, read as stale.
+     * The progress test dropped the half-lap rule for the same reason (see
+     * pb_halflap_progress); the flow test had kept it. */
+    return (target - at) % rs <= (put - at) % rs;
 }
 
 static int pb_at_put(uint32_t get, uint32_t put, uint32_t start)
@@ -683,6 +695,54 @@ static int pb_at_put(uint32_t get, uint32_t put, uint32_t start)
  * These say which of the four ways out of a lost phase each run actually used.
  */
 static unsigned s_rs_moved, s_rs_escape, s_rs_oob, s_rs_runaway, s_rs_nested;
+
+/* ---- DAH_PB_DROPLOG: what each resync threw away ----
+ *
+ * Every resync sets s_get = put and so discards whatever lies between the walk's
+ * position and PUT. If that span holds a GET_REPORT (0x17D0), the report slot it
+ * would have written stays at 0xFFFFFFFF and D3D's GetVisibilityTestResult polls
+ * it forever -- the sun-query freeze. This prints one line per resync: the
+ * reason, the span, and how many GET_REPORT headers (any subchannel, count 1)
+ * sit in it, scanned through the ring with wrap. `from` is where execution would
+ * have continued: the call's return address when the walk died inside a call. */
+static unsigned s_drop_n, s_drop_reports;
+
+static void pb_drop_note(const char *why, uint32_t from, uint32_t put)
+{
+    static int on = -1;
+    const uint8_t *mem;
+    uint32_t a, n = 0, hits = 0, base, end;
+
+    if (on < 0)
+        on = getenv("DAH_PB_DROPLOG") ? 1 : 0;
+    if (!on)
+        return;
+    s_drop_n++;
+    if (!s_ring_n) {
+        fprintf(stderr, "  [DROP] #%u %s from %08X put %08X (no ring yet)\n",
+                s_drop_n, why, from, put);
+        return;
+    }
+    base = s_ring[0].base; end = s_ring[0].end;
+    if (from < base || from >= end || put < base || put >= end) {
+        fprintf(stderr, "  [DROP] #%u %s from %08X put %08X (outside ring %08X..%08X)\n",
+                s_drop_n, why, from, put, base, end);
+        return;
+    }
+    mem = (const uint8_t *)xbox_GetMemoryOffset();
+    for (a = from & ~3u; a != put && n < (end - base) / 4u; n++) {
+        uint32_t w = *(const uint32_t *)(mem + (0x80000000u | a));
+        if ((w & 0xFFFC1FFFu) == ((1u << 18) | 0x17D0u))
+            hits++;
+        a += 4;
+        if (a >= end)
+            a = base;
+    }
+    s_drop_reports += hits;
+    fprintf(stderr, "  [DROP] #%u %s from %08X put %08X: %u words skipped, "
+                    "%u GET_REPORT (total %u)\n",
+            s_drop_n, why, from, put, n, hits, s_drop_reports);
+}
 
 /* Feed the parameters of the method in progress to the survey and the
  * executor, up to PUT. */
@@ -792,6 +852,7 @@ void nv2a_pb_scan(uint32_t put_phys)
                                     "0x%08X..0x%08X); resync\n",
                             at, s_ring_lo, s_ring_hi);
             }
+            pb_drop_note("escape", s_in_call ? s_ret : at, put);
             s_get = put, s_pend_left = 0;
             s_rs_escape++;
             break;
@@ -802,6 +863,7 @@ void nv2a_pb_scan(uint32_t put_phys)
             xbox_Nv2aAckBusyBits();
 
         if (s_get >= PB_RAM_BYTES) {
+            pb_drop_note("oob", s_in_call ? s_ret : at, put);
             s_get = put, s_pend_left = 0;
             s_rs_oob++;
             break;
@@ -812,6 +874,7 @@ void nv2a_pb_scan(uint32_t put_phys)
         s_hist_n++;
 
         if (++words > 0x400000u || unknown > 64) {
+            pb_drop_note("runaway", at, put);
             s_get = put, s_pend_left = 0;                      /* lost sync, or runaway */
             s_rs_runaway++;
             break;
@@ -821,7 +884,7 @@ void nv2a_pb_scan(uint32_t put_phys)
         if ((w & 0xE0000003u) == 0x20000000u) {  /* old-style jump */
             target = w & 0x1FFFFFFCu;
             if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
-            if (!pb_flow_allowed(target, put)) { s_rs_flowbound++; break; }
+            if (!pb_flow_allowed(at, target, put)) { pb_drop_note("flowbound(no skip; walk parks after flow word)", s_get, put); s_rs_flowbound++; break; }
             pb_flow(at, w, target);
             s_get = target;
             jumps++;
@@ -830,7 +893,7 @@ void nv2a_pb_scan(uint32_t put_phys)
         if ((w & 3u) == 1u) {                   /* jump */
             target = w & 0xFFFFFFFCu;
             if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
-            if (!pb_flow_allowed(target, put)) { s_rs_flowbound++; break; }
+            if (!pb_flow_allowed(at, target, put)) { pb_drop_note("flowbound(no skip; walk parks after flow word)", s_get, put); s_rs_flowbound++; break; }
             pb_flow(at, w, target);
             s_get = target;
             jumps++;
@@ -839,11 +902,12 @@ void nv2a_pb_scan(uint32_t put_phys)
         if ((w & 3u) == 2u) {                  /* call */
             target = w & 0xFFFFFFFCu;
             if (pb_bad_target(w, at, target, put)) { PB_BAD_FLOW(at, put); }
-            if (!pb_flow_allowed(target, put)) { s_rs_flowbound++; break; }
+            if (!pb_flow_allowed(at, target, put)) { pb_drop_note("flowbound(no skip; walk parks after flow word)", s_get, put); s_rs_flowbound++; break; }
             if (s_in_call) {
                 /* One level only: the hardware raises a CALL error and stops
                  * the pusher. Taking it would overwrite the return address
                  * and send the first RETURN to the wrong place. */
+                pb_drop_note("nested-call", s_ret, put);
                 s_in_call = 0;
                 s_get = put, s_pend_left = 0;
                 s_rs_nested++;
