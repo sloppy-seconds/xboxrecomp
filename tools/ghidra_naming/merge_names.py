@@ -144,6 +144,7 @@ strnicmp stricmp strcmpi stricoll strlwr strupr strrev strset strnset
 itoa ltoa ultoa ecvt fcvt gcvt swab
 logb logbf scalb scalbn ilogb significand drem j0 j1 jn y0 y1 yn gamma
 _ftol _ftol2 _alldiv _aulldiv _allmul _allrem _aullrem _allshl _allshr _aullshr
+fpclass _fpclass flushall _flushall fcloseall _fcloseall rmtmp _rmtmp
 """.split())
 
 RESERVED = C_KEYWORDS | C_STDLIB
