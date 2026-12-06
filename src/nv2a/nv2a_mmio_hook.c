@@ -491,6 +491,48 @@ static LONG nv2a_posix_veh(PEXCEPTION_POINTERS ep)
 }
 #endif /* !_WIN32 */
 
+#if defined(_WIN32)
+/* Windows counterpart of nv2a_posix_veh: the same write trap over the same
+ * read-only aperture, with Windows' own exception record (the data address is
+ * ExceptionInformation[1]; [0] is 1 for a store). */
+static int g_nv2a_win_unhandled;
+static int g_nv2a_win_trace;
+
+static LONG CALLBACK nv2a_win_veh(PEXCEPTION_POINTERS ep)
+{
+    uintptr_t addr;
+    uint32_t va;
+
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    addr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    va = (uint32_t)(addr - (uintptr_t)g_mem_offset);
+    if (va - NV2A_MMIO_BASE >= 0x01000000u)
+        return EXCEPTION_CONTINUE_SEARCH;
+    /* Read-only pages fault only on stores; anything else is not ours. */
+    if (ep->ExceptionRecord->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (g_nv2a_win_trace && g_nv2a_win_unhandled < 4096)
+        fprintf(stderr, "[NV2A] write 0x%08X (offset 0x%06X) prev=0x%08X\n",
+                va, va - NV2A_MMIO_BASE, *(const volatile uint32_t *)addr);
+    if (nv2a_hook_handle_mmio(ep->ContextRecord, addr, va, 1))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    /* Undecoded or unmodelled: let the store land, and say so. */
+    if (g_nv2a_win_unhandled < 5) {
+        g_nv2a_win_unhandled++;
+        fprintf(stderr, "[NV2A] unhandled write 0x%08X (offset 0x%06X)\n",
+                va, va - NV2A_MMIO_BASE);
+    }
+    {
+        DWORD old;
+        if (!VirtualProtect((void *)(addr & ~(uintptr_t)0xFFF), 0x1000,
+                            PAGE_READWRITE, &old))
+            return EXCEPTION_CONTINUE_SEARCH;
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
 void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
 {
     g_mem_offset = xbox_mem_offset;
@@ -519,13 +561,32 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
      * its accesses come here; the title's handler routes them, which is why
      * this is done only once it has installed the hook. */
 #if defined(_WIN32)
+    /* The POSIX scheme below, on Windows: the whole aperture read-only so
+     * every register store reaches nv2a_win_veh, the PFIFO DMA_PUT/GET page
+     * writable (the ack thread reads the pair from RAM). Reads keep working,
+     * for the host-side readers. It used to trap only the PVIDEO page, with
+     * PAGE_NOACCESS: every other register write landed in RAM unseen, and a
+     * read of PVIDEO from generated code (no decoder for loads) killed it. */
     {
         DWORD old_protect;
-        void *page = (void *)((uintptr_t)(NV2A_MMIO_BASE + NV2A_PVIDEO_MMIO) +
-                              g_mem_offset);
-        if (!VirtualProtect(page, 0x1000, PAGE_NOACCESS, &old_protect))
-            fprintf(stderr, "[NV2A] PVIDEO registers not trapped (error %lu); "
-                    "the video overlay will not show\n", GetLastError());
+        void *ap = (void *)((uintptr_t)NV2A_MMIO_BASE + g_mem_offset);
+        void *pfifo_user = (void *)((uintptr_t)NV2A_MMIO_BASE + 0x800000u + g_mem_offset);
+        if (!VirtualProtect(ap, 0x01000000, PAGE_READONLY, &old_protect))
+            fprintf(stderr, "[NV2A] could not write-trap the register aperture "
+                    "(error %lu); GPU writes stay inert\n", GetLastError());
+        else
+            fprintf(stderr, "[NV2A] register aperture write-trapped: %p (16 MB)\n", ap);
+        if (!VirtualProtect(pfifo_user, 0x1000, PAGE_READWRITE, &old_protect))
+            fprintf(stderr, "[NV2A] PFIFO DMA page still trapped (error %lu); "
+                    "the ack thread will read DMA_PUT as 0\n", GetLastError());
+        else
+            fprintf(stderr, "[NV2A] PFIFO DMA_PUT/GET page left writable "
+                    "(ack thread reads it from RAM)\n");
+        AddVectoredExceptionHandler(1, nv2a_win_veh);
+        {
+            const char *t = getenv("RECOMP_NV2A_TRACE");
+            g_nv2a_win_trace = (t && *t && *t != '0');
+        }
     }
 #else
     /* PROT_READ, not PROT_NONE, and that choice is load-bearing.

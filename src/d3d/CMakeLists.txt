@@ -2,7 +2,7 @@
 #   _WIN32 -> backed by Direct3D 11 (d3d8_*.c, d3d8_combiners.c, d3d8_vsh.c)
 #   POSIX  -> backed by OpenGL 3.3 core via SDL2 + libepoxy (d3d8_gl.c)
 
-if(WIN32)
+if(WIN32 AND NOT RECOMP_NO_SDL2)
     add_library(xbox_d3d8 STATIC
         d3d8_device.c
         d3d8_gamma.c
@@ -18,6 +18,7 @@ if(WIN32)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_smoke
                      ${CMAKE_CURRENT_BINARY_DIR}/d3d8_smoke)
 else()
+    # RECOMP_NO_SDL2: the client renders (on Windows too, instead of D3D11).
     if(RECOMP_NO_SDL2)
         # d3d8_gl.c is the PC COM IDirect3DDevice8 back end on SDL2 + OpenGL.
         # A title that calls the flat Xbox D3D8 entry points never reaches it,

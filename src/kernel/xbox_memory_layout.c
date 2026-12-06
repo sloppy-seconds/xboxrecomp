@@ -598,10 +598,27 @@ static RECOMP_TLS int s_ac97_stepping = 0;
  * Falls back to a plain store, which is only safe while the page is open. */
 static void ac97_poke8(uint32_t off, uint8_t v)
 {
+#if defined(_WIN32)
+    /* Windows has no /proc/self/mem; WriteProcessMemory on our own process
+     * stores into a read-only page the same way on Windows (kernelbase lifts
+     * and restores the protection around the copy). */
+    SIZE_T done = 0;
+    DWORD old;
+    if (WriteProcessMemory(GetCurrentProcess(), (char *)g_ac97_page + off, &v, 1, &done) && done == 1)
+        return;
+    /* Wine refuses a read-only page (ERROR_NOACCESS): open it around the store. */
+    if (VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_READWRITE, &old)) {
+        *(volatile uint8_t *)((char *)g_ac97_page + off) = v;
+        VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, old, &old);
+        return;
+    }
+    (void)g_ac97_mem;
+#else
     if (g_ac97_mem >= 0 &&
             pwrite(g_ac97_mem, &v, 1,
                    (off_t)(uintptr_t)((char *)g_ac97_page + off)) == 1)
         return;
+#endif
     *(volatile uint8_t *)((char *)g_ac97_page + off) = v;
 }
 
@@ -1660,6 +1677,33 @@ int xbox_Nv2aRegWriteOpaque(uint32_t offset, uint32_t value)
 
     if (!r)
         return 0;
+#if defined(_WIN32)
+    {
+        /* WriteProcessMemory first (Windows lifts and restores the protection
+         * inside it). If this Windows -- or Wine -- refuses a read-only page,
+         * do the same by hand: a few instructions during which a guest store
+         * to this page would land untrapped, which the fence latch's callers
+         * accept over a latch that never moves. */
+        static volatile LONG said;
+        SIZE_T done = 0;
+        DWORD old;
+        (void)memfd;
+        if (WriteProcessMemory(GetCurrentProcess(), (void *)r, &value, 4, &done) && done == 4) {
+            if (!InterlockedExchange(&said, 1))
+                fprintf(stderr, "  [NV2A] opaque register stores: WriteProcessMemory\n");
+            return 1;
+        }
+        if (!VirtualProtect((void *)((uintptr_t)r & ~(uintptr_t)0xFFF), 0x1000,
+                            PAGE_READWRITE, &old))
+            return 0;
+        *r = value;
+        VirtualProtect((void *)((uintptr_t)r & ~(uintptr_t)0xFFF), 0x1000, old, &old);
+        if (!InterlockedExchange(&said, 1))
+            fprintf(stderr, "  [NV2A] opaque register stores: VirtualProtect around the store "
+                    "(WriteProcessMemory refused, error %lu)\n", GetLastError());
+        return 1;
+    }
+#else
     if (memfd < 0)
         memfd = open("/proc/self/mem", O_WRONLY | O_CLOEXEC);
     if (memfd < 0)
@@ -1667,6 +1711,7 @@ int xbox_Nv2aRegWriteOpaque(uint32_t offset, uint32_t value)
     if (pwrite(memfd, &value, 4, (off_t)(uintptr_t)r) != 4)
         return 0;
     return 1;
+#endif
 }
 
 /* RECOMP_FENCE_LATCH=progress: keep the PGRAPH 0x400B10 latch equal to the
