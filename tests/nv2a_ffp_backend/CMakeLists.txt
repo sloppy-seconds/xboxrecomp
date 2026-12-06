@@ -4,6 +4,7 @@ enable_testing()
 set(NV2A_BACKEND_TEST_SOURCES
     ../../src/kernel/nv2a_pb_exec.c
     ../../src/kernel/nv2a_vsh_interp.c
+    ../../src/kernel/nv2a_vsh_glsl.c
     ../../src/kernel/nv2a_combiner.c
     ../../src/kernel/nv2a_flip_hold.c)
 set(NV2A_BACKEND_FIXTURE nv2a_backend_fixture.c)

@@ -42,6 +42,7 @@
  * Morton order, not a second one that can disagree with it. */
 #include "../d3d/d3d8_swizzle.h"
 #include "nv2a_vsh_interp.h"
+#include "nv2a_vsh_glsl.h"
 #include "nv2a_combiner.h"
 #include "nv2a_backend.h"
 #if defined(_WIN32)
@@ -3701,6 +3702,197 @@ static uint32_t s_xfc_idx[1u << XF_CACHE_BITS], s_xfc_pos[1u << XF_CACHE_BITS];
 static uint32_t s_xfc_gen[1u << XF_CACHE_BITS], s_xfc_g;
 static unsigned long long s_xfc_hits, s_xfc_runs;
 
+/* ---- vertex programs on the host GPU (Nv2aProgramBatch, nv2a_vsh_glsl.h) ----
+ *
+ * Instead of running the program per vertex here, hand the back end the
+ * program's inputs and let it run the translated program. Inputs come from the
+ * same fetch path as transform_vertex (so attribute conversion is identical),
+ * one entry per distinct index; the primitive becomes a triangle list in the
+ * same order and winding raster_batch's CPU loop uses. Anything this cannot
+ * express goes the CPU way unchanged: no back-end hook, CXT_WRITE programs,
+ * occlusion counting (only the CPU rasteriser counts pixels), points and
+ * lines, and whatever the back end refuses. RECOMP_VSH_GPU=0 turns it off. */
+static float (*s_pg_in)[NV2A_VSH_INPUTS][4];
+static uint32_t *s_pg_idx, *s_pg_map;
+static uint32_t s_pg_tri_cap;
+static uint32_t s_pgc_idx[1u << XF_CACHE_BITS], s_pgc_pos[1u << XF_CACHE_BITS];
+static uint32_t s_pgc_gen[1u << XF_CACHE_BITS], s_pgc_g;
+static uint64_t s_pg_hash;
+static uint32_t s_pg_rev = 0xFFFFFFFFu;
+unsigned long long nv2a_pg_batches, nv2a_pg_refused;
+
+static uint32_t pg_input(uint32_t ix, uint32_t *ninputs)
+{
+    uint32_t k = (ix * 2654435761u) >> (32 - XF_CACHE_BITS), a, u;
+
+    if (s_pgc_gen[k] == s_pgc_g && s_pgc_idx[k] == ix)
+        return s_pgc_pos[k];
+    u = (*ninputs)++;
+    for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+        if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
+            memcpy(s_pg_in[u][a], s_gpu.imm_attr[a], sizeof s_pg_in[u][a]);
+        else
+            fetch_attr(&s_gpu.attr[a], ix, s_pg_in[u][a]);
+    }
+    s_pgc_gen[k] = s_pgc_g; s_pgc_idx[k] = ix; s_pgc_pos[k] = u;
+    return u;
+}
+
+static int raster_batch_program_gpu(void)
+{
+    static int off = -1, near_z = -1;
+    uint32_t n = s_gpu.idx_count, i, ni = 0, nt = 0, *o;
+    Nv2aProgramBatch pb;
+    Nv2aSurface surf;
+    Nv2aRenderState rs;
+    Nv2aTexture tex[4];
+    int st, ok;
+
+    if (off < 0) {
+        const char *e = getenv("RECOMP_VSH_GPU");
+        off = e && e[0] == '0';
+        e = getenv("RECOMP_CLIP_NEAR_Z");
+        near_z = !(e && e[0] == '0');
+    }
+    if (off || !s_backend || !s_backend->draw || !s_backend->draw_program
+        || nv2a_vsh_cxt_write() || s_gpu.zpass_enable || n < 3)
+        return 0;
+    switch (s_gpu.prim) {
+    case NV_PRIM_TRIANGLES: case NV_PRIM_TRIANGLE_STRIP: case NV_PRIM_TRIANGLE_FAN:
+    case NV_PRIM_POLYGON: case NV_PRIM_QUADS: case NV_PRIM_QUAD_STRIP:
+        break;
+    default:
+        return 0;
+    }
+    if (nv2a_vsh_program_revision() != s_pg_rev) {
+        s_pg_rev = nv2a_vsh_program_revision();
+        s_pg_hash = nv2a_vsh_program_hash(nv2a_vsh_program_memory(),
+                                          nv2a_vsh_start_slot(), NULL, NULL);
+    }
+    if (!s_pg_hash)
+        return 0;                         /* no FINAL: the CPU path refuses it too */
+    s_xf_no_tex = 0;
+    if (!backend_wants_batch(s_gpu.texs[0].valid))
+        return 0;                         /* CPU rasteriser draws it, as before */
+
+    if (!s_pg_in) {
+        s_pg_in = malloc((size_t)NV_MAX_INDICES * sizeof *s_pg_in);
+        s_pg_map = malloc((size_t)NV_MAX_INDICES * sizeof *s_pg_map);
+        if (!s_pg_in || !s_pg_map)
+            return 0;
+    }
+    if (2 * n > s_pg_tri_cap) {           /* quads: 6 indices per 4 */
+        free(s_pg_idx);
+        s_pg_tri_cap = 2 * n + 64;
+        if (!(s_pg_idx = malloc((size_t)s_pg_tri_cap * 3 * sizeof *s_pg_idx))) {
+            s_pg_tri_cap = 0;
+            return 0;
+        }
+    }
+    if (++s_pgc_g == 0) {
+        memset(s_pgc_gen, 0, sizeof s_pgc_gen);
+        s_pgc_g = 1;
+    }
+    for (i = 0; i < n; i++)
+        s_pg_map[i] = pg_input(s_gpu.idx[i], &ni);
+    o = s_pg_idx;
+#define PG_TRI(a, b, c) do { o[0] = s_pg_map[a]; o[1] = s_pg_map[b]; \
+                             o[2] = s_pg_map[c]; o += 3; nt++; } while (0)
+    switch (s_gpu.prim) {
+    case NV_PRIM_TRIANGLES:
+        for (i = 0; i + 2 < n; i += 3) PG_TRI(i, i + 1, i + 2);
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        for (i = 0; i + 2 < n; i++) {
+            if ((i & 1) && strip_alt_winding()) PG_TRI(i + 1, i, i + 2);
+            else                                PG_TRI(i, i + 1, i + 2);
+        }
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+    case NV_PRIM_POLYGON:
+        for (i = 1; i + 1 < n; i++) PG_TRI(0, i, i + 1);
+        break;
+    case NV_PRIM_QUADS:
+        for (i = 0; i + 3 < n; i += 4) { PG_TRI(i, i + 1, i + 2); PG_TRI(i, i + 2, i + 3); }
+        break;
+    default:                              /* NV_PRIM_QUAD_STRIP */
+        for (i = 0; i + 3 < n; i += 2) { PG_TRI(i, i + 1, i + 3); PG_TRI(i, i + 3, i + 2); }
+        break;
+    }
+#undef PG_TRI
+    if (!nt)
+        return 1;                         /* nothing to draw; the CPU path agrees */
+
+    xf_set_viewport();
+    current_surface(&surf);
+    current_render_state(&rs);
+    memset(&pb, 0, sizeof pb);
+    pb.base.count = nt * 3;
+    pb.base.state = &rs;
+    pb.base.rc = &s_gpu.rc;
+    {
+        const Nv2aTexture *stage[4] = { NULL, NULL, NULL, NULL };
+        if (s_gpu.texs[0].valid)
+            for (st = 0; st < 4; st++) {
+                if (!s_gpu.texs[st].valid)
+                    continue;
+                fill_nv2a_texture(&tex[st], &s_gpu.texs[st]);
+                stage[st] = &tex[st];
+            }
+        pb.base.texture = stage[0];  pb.base.texture1 = stage[1];
+        pb.base.texture2 = stage[2]; pb.base.texture3 = stage[3];
+    }
+    pb.inputs = (const float (*)[16][4])s_pg_in;
+    pb.input_count = ni;
+    pb.indices = s_pg_idx;
+    pb.index_count = nt * 3;
+    pb.program = nv2a_vsh_program_memory();
+    pb.program_start = nv2a_vsh_start_slot();
+    pb.program_hash = s_pg_hash;
+    pb.constants = nv2a_vsh_constants();
+    pb.aa_sx = s_gpu.aa_sx;
+    pb.aa_sy = s_gpu.aa_sy;
+    pb.clip_w = NV_CLIP_W;
+    pb.clip_z = s_xf_o[2];
+    pb.clip_near_z = near_z;
+    /* backend_from_xf's scales, stage by stage. */
+    pb.uv_scale[0] = pb.uv_scale[1] = 1.0f;
+    if (tex_size_from_format(s_gpu.texs[0].color)) {
+        pb.uv_scale[0] = (float)s_gpu.texs[0].width;
+        pb.uv_scale[1] = (float)s_gpu.texs[0].height;
+    }
+    for (st = 0; st < 4; st++) {
+        const Texture *t = &s_gpu.texs[st];
+        pb.tc_scale[st][0] = pb.tc_scale[st][1] = 1.0f;
+        if (t->valid && !tex_size_from_format(t->color) && t->width && t->height) {
+            pb.tc_scale[st][0] = 1.0f / (float)t->width;
+            pb.tc_scale[st][1] = 1.0f / (float)t->height;
+        }
+    }
+    pb.fog_enable = s_gpu.fog_enable;
+    pb.fog_mode = s_gpu.fog_mode;
+    pb.fog_param[0] = s_gpu.fog_param[0];
+    pb.fog_param[1] = s_gpu.fog_param[1];
+    pb.fog_rgb[0] = (float)(s_gpu.fog_color & 0xFFu) / 255.0f;      /* R in bits 0-7 */
+    pb.fog_rgb[1] = (float)((s_gpu.fog_color >> 8) & 0xFFu) / 255.0f;
+    pb.fog_rgb[2] = (float)((s_gpu.fog_color >> 16) & 0xFFu) / 255.0f;
+
+    ok = s_backend->draw_program(&surf, &pb);
+    s_backend_batch_ok = -1;              /* the next batch is a new question */
+    if (!ok) {
+        nv2a_pg_refused++;
+        return 0;
+    }
+    nv2a_pg_batches++;
+    s_gpu.batches_program++;
+    s_gpu.verts_program += n;
+    s_gpu.tris_drawn += nt;
+    if (s_gpu.texs[0].valid)
+        note_texture_use();
+    note_drawn();
+    return 1;
+}
+
 static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
@@ -3710,6 +3902,8 @@ static void raster_batch_program(void)
     if (nocache < 0)
         nocache = getenv("RECOMP_VSH_NOCACHE") != NULL;
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+        return;
+    if (batch_uses_program() && raster_batch_program_gpu())
         return;
     use_cache = !nocache && !nv2a_vsh_cxt_write();
     if (use_cache && ++s_xfc_g == 0) {

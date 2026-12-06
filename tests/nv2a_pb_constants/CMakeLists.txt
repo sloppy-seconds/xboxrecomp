@@ -4,6 +4,7 @@ enable_testing()
 add_executable(nv2a-pb-constants-test nv2a_pb_constants_test.c
     ../../src/kernel/nv2a_pb_exec.c
     ../../src/kernel/nv2a_vsh_interp.c
+    ../../src/kernel/nv2a_vsh_glsl.c
     ../../src/kernel/nv2a_combiner.c
     ../../src/kernel/nv2a_flip_hold.c)
 target_include_directories(nv2a-pb-constants-test PRIVATE ../../src/kernel ../../src)

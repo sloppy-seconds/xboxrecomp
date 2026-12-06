@@ -28,6 +28,7 @@
  * the runtime's screen-space epilogue (RCC of R12.w, then a MAD into oPos).
  */
 #include "nv2a_vsh_interp.h"
+#include "nv2a_vsh_glsl.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -588,6 +589,82 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
 
 static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 
+/* ---- accessors for nv2a_vsh_glsl.h ---------------------------------------- */
+
+const uint32_t (*nv2a_vsh_program_memory(void))[4] { return (const uint32_t (*)[4])s_program; }
+uint32_t nv2a_vsh_start_slot(void) { return s_start_slot; }
+uint32_t nv2a_vsh_program_revision(void) { return s_program_revision; }
+const float (*nv2a_vsh_constants(void))[4] { return (const float (*)[4])s_const; }
+
+/* ---- RECOMP_VSH_CAPTURE=dir: save real programs for tools/vsh_gpu_check ---- *
+ *
+ * One file per distinct program (by nv2a_vsh_program_hash), vsh_<hash>.bin:
+ *   "VSHC" u32 version(1) u32 ninsn, then ninsn x 4 u32 instruction words,
+ *   then records: float in[16][4], float c[192][4], Nv2aVshOutput out.
+ * Up to 192 records a program, sampled every 61st vertex so they span many
+ * batches and constant states. CXT_WRITE programs are skipped (the GLSL path
+ * refuses them). Off unless the variable is set. */
+static void vsh_capture(const float in[NV2A_VSH_INPUTS][4], const Nv2aVshOutput *out)
+{
+    enum { MAXP = 256, MAXREC = 192 };
+    static const char *dir;
+    static int init;
+    static uint64_t hashes[MAXP];
+    static uint32_t recs[MAXP], nprog;
+    static uint32_t last_rev = 0xFFFFFFFFu, last_idx;
+    static unsigned long tick;
+    uint32_t idx;
+    char path[512];
+    FILE *f;
+
+    if (!init) {
+        init = 1;
+        dir = getenv("RECOMP_VSH_CAPTURE");
+    }
+    if (!dir || s_cxt_write)
+        return;
+    if (s_program_revision != last_rev) {
+        uint32_t n;
+        uint64_t h = nv2a_vsh_program_hash(nv2a_vsh_program_memory(), s_start_slot, &n, NULL);
+        last_rev = s_program_revision;
+        last_idx = MAXP;
+        if (!h)
+            return;
+        for (idx = 0; idx < nprog && hashes[idx] != h; idx++)
+            ;
+        if (idx == nprog) {
+            if (nprog == MAXP)
+                return;
+            hashes[nprog] = h;
+            recs[nprog] = 0;
+            nprog++;
+            snprintf(path, sizeof path, "%s/vsh_%016llx.bin", dir, (unsigned long long)h);
+            f = fopen(path, "wb");
+            if (!f)
+                return;
+            {
+                uint32_t hdr[3] = { 0x43485356u, 1u, n };
+                fwrite(hdr, sizeof hdr, 1, f);
+                fwrite(s_program[s_start_slot], 16, n, f);
+            }
+            fclose(f);
+        }
+        last_idx = idx;
+    }
+    if (last_idx >= MAXP || recs[last_idx] >= MAXREC || (tick++ % 61) != 0)
+        return;
+    snprintf(path, sizeof path, "%s/vsh_%016llx.bin", dir,
+             (unsigned long long)hashes[last_idx]);
+    f = fopen(path, "ab");
+    if (!f)
+        return;
+    fwrite(in, sizeof(float) * 4, NV2A_VSH_INPUTS, f);
+    fwrite(s_const, sizeof s_const, 1, f);
+    fwrite(out, sizeof *out, 1, f);
+    fclose(f);
+    recs[last_idx]++;
+}
+
 int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
 {
     static int mode = -1;            /* 0 fields, 1 decoded, 2 both, compared */
@@ -601,8 +678,12 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
         if (getenv("RECOMP_VSH_DUMP"))
             mode = 0;
     }
-    if (mode == 1)
-        return vsh_run_decoded(in, out);
+    if (mode == 1) {
+        int r = vsh_run_decoded(in, out);
+        if (r)
+            vsh_capture(in, out);
+        return r;
+    }
     if (mode == 2 && !s_cxt_write) {
         /* A program that writes c[] would write it twice; those run once. */
         static unsigned long long checked;

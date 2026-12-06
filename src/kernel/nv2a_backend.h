@@ -132,6 +132,37 @@ typedef struct {
     const Nv2aRenderState *state;
 } Nv2aBatch;
 
+/* A vertex-program batch handed over BEFORE transformation, for a back end
+ * that runs the title's vertex program on the host GPU (nv2a_vsh_glsl.h).
+ * The executor has fetched each referenced vertex's sixteen inputs as float4
+ * with the same attribute conversion the CPU interpreter uses, and expanded the
+ * primitive into a triangle list with the CPU path's winding. Everything the
+ * CPU path does after the program -- the oPos.w fix-up, the anti-aliasing
+ * scale, the w > NV_CLIP_W and near-z clip planes, the fog factor and the
+ * texture-coordinate normalisation -- is described by the fields below for the
+ * back end to repeat per vertex. `base` is the batch exactly as draw() would
+ * get it, minus the vertices. */
+typedef struct {
+    Nv2aBatch base;                 /* vertices NULL, count = index_count */
+    const float (*inputs)[16][4];   /* one entry per distinct vertex */
+    uint32_t input_count;
+    const uint32_t *indices;        /* triangle list into inputs */
+    uint32_t index_count;
+    const uint32_t (*program)[4];   /* NV2A_VSH_SLOTS slots */
+    uint32_t program_start;
+    uint64_t program_hash;          /* nv2a_vsh_program_hash; never 0 here */
+    const float (*constants)[4];    /* 192, as the interpreter would read them */
+    float aa_sx, aa_sy;             /* pos.xy scale after the program */
+    float clip_w;                   /* drop where w < clip_w (NV_CLIP_W) */
+    float clip_z;                   /* drop where z*w - clip_z*w < 0 ... */
+    int   clip_near_z;              /* ... when this is set */
+    float uv_scale[2];              /* Nv2aVertex.u,v = t0.xy * uv_scale (texels) */
+    float tc_scale[4][2];           /* Nv2aVertex.tc[st].xy = t[st].xy * tc_scale */
+    uint32_t fog_enable, fog_mode;  /* fog factor, as the CPU path computes it */
+    float fog_param[2];
+    float fog_rgb[3];               /* SET_FOG_COLOR, 0..1 */
+} Nv2aProgramBatch;
+
 typedef struct {
     /* flags: CLEAR_SURFACE bits (Z 0x1, stencil 0x2, colour 0xF0).
      * zstencil: SET_ZSTENCIL_CLEAR_VALUE (depth in the top 24 bits for Z24S8). */
@@ -153,6 +184,10 @@ typedef struct {
                    const Nv2aTexture *tex);
     void (*draw)(const Nv2aSurface *s, const Nv2aBatch *b);
     void (*flip)(void);
+    /* Optional. Draw a vertex-program batch on the GPU (Nv2aProgramBatch).
+     * Asked only for batches accepts() already took. Return 1 if drawn, 0 to
+     * have the executor transform and draw it on the CPU as before. */
+    int (*draw_program)(const Nv2aSurface *s, const Nv2aProgramBatch *b);
 } Nv2aBackend;
 
 /* Register (or, with NULL, remove) the back end. Call before the title starts
