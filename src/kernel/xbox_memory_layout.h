@@ -266,6 +266,9 @@ BOOL xbox_IsXboxAddress(uintptr_t address);
  * Returns NULL if memory layout is not initialized.
  */
 void *xbox_GetMemoryBase(void);
+/* The guest's memory is mapped. Not xbox_GetMemoryBase() != NULL: in a wasm build
+ * RAM starts at address 0 (xbox_wasm.h). */
+int xbox_MemoryLayoutReady(void);
 
 /**
  * Get the offset from Xbox VA to actual mapped address.

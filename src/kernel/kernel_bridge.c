@@ -64,11 +64,21 @@ int  xbox_worker_stack_alloc(void);
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
 
+#if defined(__EMSCRIPTEN__)
+/* wasm: guest VA == wasm address, mirrors and the tiled aperture folded
+ * (xbox_wasm.h), so a pointer the title hands in through a mirror reaches the
+ * same bytes as it does natively through the mirror's view. */
+#include "xbox_wasm.h"
+#define BRIDGE_PTR(addr) xbox_wasm_va((uint32_t)(uintptr_t)(addr))
+#else
+#define BRIDGE_PTR(addr) ((uintptr_t)(addr) + g_xbox_mem_offset)
+#endif
+
 /* Memory access - same as recomp_types.h MEM32 but without the #define guard */
-#define BRIDGE_MEM32(addr) (*(volatile uint32_t *)((uintptr_t)(addr) + g_xbox_mem_offset))
+#define BRIDGE_MEM32(addr) (*(volatile uint32_t *)BRIDGE_PTR(addr))
 
 /* Translate Xbox VA to native pointer (NULL-safe: 0 → NULL) */
-#define XBOX_TO_NATIVE(va) ((va) ? (void*)((uintptr_t)(va) + g_xbox_mem_offset) : NULL)
+#define XBOX_TO_NATIVE(va) ((va) ? (void*)BRIDGE_PTR(va) : NULL)
 
 /* ── Guest buffers the host is about to touch ───────────
  *
@@ -144,8 +154,8 @@ static int bridge_buf_ok(uint32_t va, uint32_t bytes, const char *export_name)
  * it with the expected structures.
  */
 
-#define BRIDGE_MEM16(addr) (*(volatile uint16_t *)((uintptr_t)(addr) + g_xbox_mem_offset))
-#define BRIDGE_MEM8(addr)  (*(volatile uint8_t  *)((uintptr_t)(addr) + g_xbox_mem_offset))
+#define BRIDGE_MEM16(addr) (*(volatile uint16_t *)BRIDGE_PTR(addr))
+#define BRIDGE_MEM8(addr)  (*(volatile uint8_t  *)BRIDGE_PTR(addr))
 
 /**
  * Get the Xbox VA of data for a kernel DATA export ordinal.
@@ -4314,6 +4324,51 @@ static NTSTATUS bridge_create_file_open(
     return st;
 }
 
+/* RECOMP_DUMP_ON_OPEN=<substring>=<prefix>: the first time a file whose guest path
+ * contains <substring> opens, write guest RAM (64 MB from VA 0) to <prefix>.ram and
+ * the contiguous window (64 MB from VA 0x80000000) to <prefix>.contig, from the
+ * opening thread while the others run. A fixed event, so two builds of the same
+ * title can be compared at the same point (the wasm runtime against the native one). */
+static void dump_store(const char *prefix, const char *ext, uint32_t va, uint32_t size)
+{
+    char path[1024];
+    FILE *f;
+    uint32_t done;
+
+    snprintf(path, sizeof path, "%s.%s", prefix, ext);
+    f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "  [DUMP] cannot write %s\n", path);
+        return;
+    }
+    for (done = 0; done < size; done += 0x10000)
+        fwrite((const void *)(uintptr_t)BRIDGE_PTR(va + done), 1, 0x10000, f);
+    fclose(f);
+}
+
+static void dump_on_open(const char *gpath)
+{
+    static volatile LONG done;
+    const char *spec = getenv("RECOMP_DUMP_ON_OPEN");
+    char sub[256];
+    const char *eq;
+    size_t n;
+
+    if (!spec || done || !(eq = strchr(spec, '=')))
+        return;
+    n = (size_t)(eq - spec);
+    if (n == 0 || n >= sizeof sub)
+        return;
+    memcpy(sub, spec, n);
+    sub[n] = 0;
+    if (!strstr(gpath, sub) || InterlockedExchange(&done, 1))
+        return;
+    dump_store(eq + 1, "ram", 0x00000000u, 0x04000000u);
+    dump_store(eq + 1, "contig", 0x80000000u, 0x04000000u);
+    fprintf(stderr, "  [DUMP] guest RAM and contiguous window at the open of %s -> %s.*\n",
+            gpath, eq + 1);
+}
+
 /* Every guest open -- NtCreateFile, NtOpenFile, IoCreateFile -- comes through
  * here, so this is where each attempt is logged and where the missing-file
  * report (kernel_missing.c) sees it. NtOpenFile and IoCreateFile used to
@@ -4369,6 +4424,8 @@ static NTSTATUS bridge_create_file_impl(
             fprintf(stderr, "  [FILE] %s (disp %u opts 0x%X from 0x%08X) -> 0x%08X\n",
                     gpath, (unsigned)disposition, (unsigned)options,
                     g_xbox_kernel_caller, status);
+        if (!status)
+            dump_on_open(gpath);
     }
     fflush(stderr);
     return st;

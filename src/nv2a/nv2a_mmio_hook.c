@@ -32,7 +32,8 @@ static int g_mmio_decode_fail = 0;
 /* The model and the x86-64 access decoder are platform-neutral; only the trap
  * mechanism differs. Linux/x86-64 has one (nv2a_posix_veh below), so the body
  * below compiles for both. Other platforms keep the inert fallback. */
-#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__)) \
+        || defined(__EMSCRIPTEN__)
 
 #if !defined(_WIN32)
 #include <sys/mman.h>
@@ -68,6 +69,7 @@ void nv2a_hook_pvideo_consume(unsigned bank)
     ReleaseSRWLockExclusive(&g_pvideo_lock);
 }
 
+#if !defined(__EMSCRIPTEN__)   /* the decoder: wasm hands over (offset, value, size) */
 /* ============================================================
  * x86-64 register access helpers
  * ============================================================ */
@@ -436,12 +438,50 @@ static bool decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
     }
     return false;
 }
+#endif /* !__EMSCRIPTEN__ */
 
 /* ============================================================
  * Public API
  * ============================================================ */
 
-#if !defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+static int g_nv2a_wasm_armed;
+static int g_nv2a_trace;
+/* Pages made plain memory by xbox_Nv2aRegCommitWrite (its POSIX branch maps the
+ * page read-write, which ends the trap on it). */
+static volatile uint8_t g_nv2a_wasm_open[0x01000000u >> 12];
+
+void nv2a_hook_wasm_open_page(uint32_t mmio_offset)
+{
+    if (mmio_offset < 0x01000000u)
+        g_nv2a_wasm_open[mmio_offset >> 12] = 1;
+}
+
+/* wasm: one register store from the lifted code (offset within the aperture,
+ * the stored value, its size). Returns 0 when the store is plain memory: before
+ * nv2a_hook_init, and on the PFIFO DMA_PUT/GET page, which the POSIX hook
+ * leaves writable because the ack thread reads the pair from RAM. */
+int nv2a_hook_wasm_write(uint32_t mmio_offset, uint64_t val, int size)
+{
+    NV2AState *nv2a = nv2a_get_state();
+    bool pvideo;
+
+    if (!g_nv2a_wasm_armed || !nv2a || mmio_offset >= 0x01000000u
+            || mmio_offset - 0x800000u < 0x1000u
+            || g_nv2a_wasm_open[mmio_offset >> 12])
+        return 0;
+    if (g_nv2a_trace)
+        fprintf(stderr, "[NV2A] write 0x%08X (offset 0x%06X) value 0x%08X\n",
+                NV2A_MMIO_BASE + mmio_offset, mmio_offset, (unsigned)val);
+    pvideo = mmio_offset >= NV2A_PVIDEO_MMIO
+             && mmio_offset < NV2A_PVIDEO_MMIO + 0x1000u;
+    if (pvideo) AcquireSRWLockExclusive(&g_pvideo_lock);
+    nv2a_mmio_write(nv2a, mmio_offset, val, size);
+    if (pvideo) ReleaseSRWLockExclusive(&g_pvideo_lock);
+    g_mmio_write_count++;
+    return 1;
+}
+#elif !defined(_WIN32)
 /* Routes a trapped register write into the model.
  *
  * Registered by nv2a_hook_init() below, so it has to be declared before it.
@@ -588,6 +628,18 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
             g_nv2a_win_trace = (t && *t && *t != '0');
         }
     }
+#elif defined(__EMSCRIPTEN__)
+    /* wasm has no page protection. The lifted code's stores are rewritten to
+     * call xbox_wasm_mmio_write, which hands this aperture's to
+     * nv2a_hook_wasm_write below: the same pages as the POSIX trap (all 16 MB,
+     * the PFIFO DMA_PUT/GET page excepted), the same model call. */
+    g_nv2a_wasm_armed = 1;
+    {
+        const char *t = getenv("RECOMP_NV2A_TRACE");
+        g_nv2a_trace = (t && *t && *t != '0');
+    }
+    fprintf(stderr, "[NV2A] register aperture: writes routed to the model"
+                    " (wasm; PFIFO DMA_PUT/GET page left plain)\n");
 #else
     /* PROT_READ, not PROT_NONE, and that choice is load-bearing.
      *
@@ -656,6 +708,11 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
 #endif
 }
 
+#if defined(__EMSCRIPTEN__)
+bool nv2a_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
+                           uint32_t fault_xbox_va, int is_write)
+{ (void)ctx; (void)fault_addr; (void)fault_xbox_va; (void)is_write; return false; }
+#else
 bool nv2a_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
                            uint32_t fault_xbox_va, int is_write)
 {
@@ -670,6 +727,7 @@ bool nv2a_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
     if (pvideo) ReleaseSRWLockExclusive(&g_pvideo_lock);
     return handled;
 }
+#endif
 
 bool nv2a_hook_handle_vram(uintptr_t fault_addr, uint32_t fault_xbox_va)
 {

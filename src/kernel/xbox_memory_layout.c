@@ -12,6 +12,9 @@
  * 4. Set memory protection (read-only for .rdata)
  */
 
+#if defined(__EMSCRIPTEN__)
+#include "xbox_wasm.h"
+#endif
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_WATCH) only under it */
 #endif
@@ -47,6 +50,9 @@
 #define SECTHDR_SIZE        56
 
 static void *g_memory_base = NULL;
+/* The layout is up. Not "g_memory_base != NULL": in a wasm build the guest's
+ * RAM starts at wasm address 0 (xbox_wasm.h), so its base pointer is NULL. */
+static int g_layout_ready = 0;
 static size_t g_memory_size = 0;
 static ptrdiff_t g_memory_offset = 0;  /* actual_base - XBOX_BASE_ADDRESS */
 
@@ -279,6 +285,12 @@ static uint64_t ext_vma_span(uint64_t mirror_top)
  * the MapViewOfFileEx call it always was. */
 static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
 {
+#if defined(__EMSCRIPTEN__)
+    /* No views in wasm: the callers that alias (mirrors, the tiled aperture)
+     * have wasm branches of their own, and the address fold stands in. */
+    (void)mapping; (void)size; (void)addr;
+    return NULL;
+#endif
 #if defined(_WIN32)
     if (win_in_window((uintptr_t)addr, size)) {
         win_split_placeholder((uintptr_t)addr, size);
@@ -297,6 +309,11 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
  * documented to work. */
 static void *layout_commit_at(void *addr, size_t size)
 {
+#if defined(__EMSCRIPTEN__)
+    /* The module's memory covers every guest range at its own address. */
+    memset(addr, 0, size);
+    return addr;
+#endif
 #if defined(_WIN32)
     if (win_in_window((uintptr_t)addr, size)) {
         win_split_placeholder((uintptr_t)addr, size);
@@ -847,7 +864,7 @@ static void ac97_arm_write_trap(void)
     if (!g_mcpx_memory || g_ac97_page)
         return;
 #if !defined(_WIN32) && !defined(__aarch64__) \
-        && !(defined(__x86_64__) && defined(__linux__))
+        && !(defined(__x86_64__) && defined(__linux__)) && !defined(__EMSCRIPTEN__)
     /* No POSIX decoder for this host's stores: a trapped write would be a
      * fault nothing services. Leave the page writable. */
     (void)old;
@@ -856,7 +873,15 @@ static void ac97_arm_write_trap(void)
     return;
 #endif
     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
-#if !defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    /* Nothing to protect: xbox_wasm_mmio_write hands this page's stores to
+     * xbox_wasm_ac97_write, which applies them as ac97_posix_wr does. */
+    (void)old;
+    fprintf(stderr, "  AC97: bus-master writes routed at 0x%08X"
+                    " (wasm; channel reset completes on write)\n",
+            XBOX_MCPX_BASE + AC97_NABM_OFFSET);
+    return;
+#elif !defined(_WIN32)
     (void)old;
     /* Best available way to apply an emulated store: through the kernel, so the
      * guest page stays read-only and no store can slip past the trap unseen.
@@ -1197,7 +1222,7 @@ static int fence_readable(uint32_t va, uint32_t bytes)
      * just "not null": the device pointer is zero until the title creates the
      * device, and this thread polls from before that. Rejecting only 0 let
      * dev + get_ptr_off through as 0x34 and faulted on the very first tick. */
-    if (g_memory_base == NULL || va < XBOX_FS_BASE)
+    if (!g_layout_ready || va < XBOX_FS_BASE)
         return 0;
     /* The contiguous window is mapped separately and sits far above the main
      * range, so a size check against g_memory_size rejects it. The fence a
@@ -1615,7 +1640,16 @@ int xbox_Nv2aRegCommitWrite(uint32_t offset, uint32_t value)
 
     if (!r)
         return 0;
-#if !defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    {
+        /* What the POSIX branch below does to the page: MAP_FIXED|MAP_ANONYMOUS
+         * replaces it with a fresh zeroed read-write page, so its other
+         * registers read zero and later guest stores to it land as memory. */
+        extern void nv2a_hook_wasm_open_page(uint32_t mmio_offset);
+        memset((void *)((uintptr_t)r & ~(uintptr_t)0xFFFu), 0, 4096);
+        nv2a_hook_wasm_open_page(offset);
+    }
+#elif !defined(_WIN32)
     {
         unsigned char resident;
         void *page = (void *)((uintptr_t)r & ~(uintptr_t)0xFFFu);
@@ -1677,7 +1711,13 @@ int xbox_Nv2aRegWriteOpaque(uint32_t offset, uint32_t value)
 
     if (!r)
         return 0;
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    /* No protection to keep: the page stays routed to the model for guest
+     * stores (nv2a_hook_wasm_write), and this store lands as memory. */
+    (void)memfd;
+    *r = value;
+    return 1;
+#elif defined(_WIN32)
     {
         /* WriteProcessMemory first (Windows lifts and restores the protection
          * inside it). If this Windows -- or Wine -- refuses a read-only page,
@@ -2602,7 +2642,7 @@ void xbox_WatchInit(void)
     const char *q;
     char *endp;
 
-    if (!spec || !*spec || g_memory_base == NULL || g_watch_page)
+    if (!spec || !*spec || !g_layout_ready || g_watch_page)
         return;
 
     for (q = spec; *q == '['; q++)
@@ -2676,7 +2716,7 @@ void xbox_PeekSample(const char *label)
     const char *spec = getenv("RECOMP_PEEK");
     char buf[256], *q, *end;
 
-    if (!spec || !*spec || g_memory_base == NULL)
+    if (!spec || !*spec || !g_layout_ready)
         return;
     strncpy(buf, spec, sizeof buf - 1);
     buf[sizeof buf - 1] = 0;
@@ -2865,7 +2905,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     DWORD old_protect;
     const uint8_t *xbe = (const uint8_t *)xbe_data;
 
-    if (g_memory_base) {
+    if (g_layout_ready) {
         fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
         return FALSE;
     }
@@ -2882,6 +2922,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * at multiples of this, so growing it is what stops a title's
      * above-RAM allocations from aliasing low memory. */
     g_memory_size = g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram;
+#if !defined(__EMSCRIPTEN__)
 
     /*
      * Create a file mapping backed by the page file.
@@ -3021,6 +3062,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         return FALSE;
     }
 
+#else
+    /* wasm: guest RAM is the module memory from address 0 (xbox_wasm.h); there
+     * is nothing to map, and the base pointer is NULL by construction. */
+    g_memory_base = (void *)0;   /* fresh wasm memory is already zero */
+#endif
+    g_layout_ready = 1;
     g_memory_offset = (uintptr_t)g_memory_base - XBOX_MAP_START;
 #if defined(_WIN32)
     fprintf(stderr, "xbox_MemoryLayoutInit: guest window reservation: %s,"
@@ -3513,9 +3560,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      */
     {
         uintptr_t contig_native = XBOX_CONTIG_BASE + g_memory_offset;
+#if defined(__EMSCRIPTEN__)
+        g_contig_mapping = NULL;   /* committed in place below; tiled is folded */
+#else
         g_contig_mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
             0, (DWORD)XBOX_CONTIG_SIZE, NULL);
+#endif
         g_contig_memory = g_contig_mapping
             ? layout_map_view(g_contig_mapping, XBOX_CONTIG_SIZE,
                               (LPVOID)contig_native)
@@ -3660,9 +3711,16 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  * memory keeps what the title writes. */
                 enum { APU_TRAP_BYTES = 0x00030000 };
                 DWORD old_protect;
+#if defined(__EMSCRIPTEN__)
+                /* No page protection: the rewritten loads and stores route
+                 * this range to the APU model (xbox_wasm_mmio_read/write). */
+                (void)old_protect;
+                g_apu_mmio_trapped = 1;
+#else
                 if (VirtualProtect((char *)g_mcpx_memory, APU_TRAP_BYTES,
                                    PAGE_NOACCESS, &old_protect))
                     g_apu_mmio_trapped = 1;
+#endif
                 if (g_apu_mmio_trapped)
                     fprintf(stderr, "  APU: 0x%08X..0x%08X trapped for MMIO"
                                     " (GP/EP DSP memory left as RAM)\n",
@@ -3698,10 +3756,19 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                     char  *ro  = (char *)g_mcpx_memory + APU_RO_OFF;
                     DWORD  old2;
 
+#if defined(__EMSCRIPTEN__)
+                    /* wasm reads this page as memory (xbox_wasm_mmio_read)
+                     * and routes its writes to the model, as the native
+                     * read-only page does. */
+                    (void)old2;
+                    *(volatile uint32_t *)(ro + APU_PIO_FREE) = 0x80;
+                    {
+#else
                     if (VirtualProtect(ro, APU_RO_SIZE, PAGE_READWRITE,
                                        &old2)) {
                         *(volatile uint32_t *)(ro + APU_PIO_FREE) = 0x80;
                         VirtualProtect(ro, APU_RO_SIZE, PAGE_READONLY, &old2);
+#endif
                         fprintf(stderr, "  APU: VP page 0x%08X is readable"
                                         " RAM (polled reads answered without"
                                         " faulting)\n",
@@ -3802,6 +3869,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * intervals. All views alias the same physical pages, so reads and
      * writes at any mirror address correctly access the base data.
      */
+#if defined(__EMSCRIPTEN__)
+    fprintf(stderr, "  RAM mirror: none mapped in wasm; the %d mirrors are folded"
+            " onto RAM by address (xbox_wasm.h)\n", XBOX_NUM_MIRRORS);
+    if (0)
+#endif
     {
         int mirrors_ok = 0;
         /* The tiled aperture is a specific architectural alias -- physical RAM
@@ -3935,10 +4007,18 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          */
         if (tiled_size > XBOX_CONTIG_SIZE)
             tiled_size = XBOX_CONTIG_SIZE;
+#if defined(__EMSCRIPTEN__)
+        /* Folded by address onto the window (xbox_wasm.h); a host reader
+         * through this pointer reaches the same bytes. The alias check below
+         * then reads through the fold. */
+        (void)tiled_native;
+        g_tiled_view = g_contig_memory;
+#else
         g_tiled_view = g_contig_mapping
             ? layout_map_view(g_contig_mapping, tiled_size,
                               (LPVOID)tiled_native)
             : NULL;
+#endif
         if (g_tiled_view) {
             /* Prove the alias rather than assert it. Everything the title
              * renders goes through this window and is read back through the
@@ -3952,9 +4032,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 fprintf(stderr, "  WARNING: tiled aperture alias not checked:"
                         " contiguous window is not mapped\n");
             } else {
+#if defined(__EMSCRIPTEN__)
+                volatile uint32_t *via_tiled =
+                    (volatile uint32_t *)xbox_wasm_va(XBOX_TILED_BASE + 0x1000);
+#else
                 volatile uint32_t *via_tiled =
                     (volatile uint32_t *)((uintptr_t)(XBOX_TILED_BASE + 0x1000)
                                           + g_memory_offset);
+#endif
                 volatile uint32_t *via_contig =
                     (volatile uint32_t *)((uintptr_t)(XBOX_CONTIG_BASE + 0x1000)
                                           + g_memory_offset);
@@ -4153,6 +4238,11 @@ BOOL xbox_IsXboxAddress(uintptr_t address)
 {
     return (address >= XBOX_BASE_ADDRESS &&
             address < XBOX_BASE_ADDRESS + g_memory_size);
+}
+
+int xbox_MemoryLayoutReady(void)
+{
+    return g_layout_ready;
 }
 
 void *xbox_GetMemoryBase(void)
@@ -5265,3 +5355,86 @@ HANDLE xbox_GetMappingHandle(void)
 {
     return g_mapping_handle;
 }
+
+
+#if defined(__EMSCRIPTEN__)
+/* ── wasm: the address fold and the device dispatch (xbox_wasm.h) ─────────── */
+
+#include "apu/apu.h"
+extern MCPXAPUState *g_apu_state;
+int nv2a_hook_wasm_write(uint32_t mmio_offset, uint64_t val, int size);
+uint64_t apu_hook_wasm_read(uint32_t off, int size);
+void apu_hook_wasm_write(uint32_t off, uint64_t v, int size);
+
+void xbox_wasm_fault(uint32_t va)
+{
+    fprintf(stderr, "[WASM] guest access to 0x%08X, which the native layout does"
+                    " not map (it faults there); stopping. EIP-ish: last call"
+                    " 0x%08X\n", va, 0u);
+    fflush(stderr);
+    abort();
+}
+
+uintptr_t xbox_wasm_va_slow(uint32_t va)
+{
+    if (va < XBOX_WASM_MIRROR_TOP)
+        return va & (XBOX_WASM_RAM_SIZE - 1u);                 /* RAM mirror */
+    if (va - XBOX_WASM_TILED < XBOX_WASM_CONTIG_SIZE)
+        return va - (XBOX_WASM_TILED - XBOX_WASM_CONTIG);      /* tiled view */
+    if ((va >= XBOX_WASM_DEVICES && va < XBOX_WASM_NV2A_END)
+            || (va >= XBOX_WASM_MCPX && va < XBOX_WASM_FLASH_END))
+        return va;                                             /* apertures */
+    xbox_wasm_fault(va);
+}
+
+/* The AC'97 bus-master page's stores, as ac97_posix_wr and the POSIX trap apply
+ * them: the channel RR bit never lands, and the reset sweep runs. */
+static int xbox_wasm_ac97_write(uint32_t off, uint64_t v, int size)
+{
+    if (!g_ac97_page || off >= AC97_TRAP_BYTES)
+        return 0;
+    if (size > 8)
+        size = 8;
+    if (size >= 1 && ((uint8_t)v & AC97_RR))
+        v = (v & ~0xFFull) | (uint64_t)((uint8_t)v & (uint8_t)~AC97_RR);
+    memcpy((char *)g_ac97_page + off, &v, (size_t)size);
+    ac97_clear_reset_bits(off);
+    return 1;
+}
+
+#define WASM_APU_TRAP_END  (XBOX_MCPX_BASE + 0x00030000u)
+#define WASM_APU_RO_PAGE   (XBOX_MCPX_BASE + 0x00020000u)
+
+uint64_t xbox_wasm_mmio_read(uint32_t va, int size)
+{
+    uint64_t v = 0;
+
+    /* The APU's registers fault on read natively (PAGE_NOACCESS), except the VP
+     * page made readable RAM. NV2A, AC'97 and the rest read as memory. */
+    if (va >= XBOX_MCPX_BASE && va < WASM_APU_TRAP_END
+            && va - WASM_APU_RO_PAGE >= 0x1000u
+            && g_apu_mmio_trapped && g_apu_state)
+        return apu_hook_wasm_read(va - XBOX_MCPX_BASE, size);
+    memcpy(&v, (const void *)xbox_wasm_va(va), (size_t)size);
+    return v;
+}
+
+void xbox_wasm_mmio_write(uint32_t va, uint64_t value, int size)
+{
+    if (va < XBOX_WASM_NV2A_END) {
+        if (nv2a_hook_wasm_write(va - XBOX_WASM_DEVICES, value, size))
+            return;
+    } else if (va >= XBOX_MCPX_BASE && va < WASM_APU_TRAP_END) {
+        if (g_apu_mmio_trapped && g_apu_state) {
+            apu_hook_wasm_write(va - XBOX_MCPX_BASE, value, size);
+            return;
+        }
+    } else if (va >= XBOX_MCPX_BASE + AC97_NABM_OFFSET
+               && va < XBOX_MCPX_BASE + AC97_NABM_OFFSET + AC97_TRAP_BYTES) {
+        if (xbox_wasm_ac97_write(va - XBOX_MCPX_BASE - AC97_NABM_OFFSET,
+                                 value, size))
+            return;
+    }
+    memcpy((void *)xbox_wasm_va(va), &value, (size_t)size);
+}
+#endif

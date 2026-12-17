@@ -201,8 +201,10 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
 
     if (s_dsp_ack_count < 0)
         dsp_ack_init();
+#if !defined(__EMSCRIPTEN__)   /* wasm: guest RAM is at address 0 (kernel/xbox_wasm.h) */
     if (!d->ram_ptr)
         return;
+#endif
     if (s_dsp_ack_auto) {
         uint32_t *slot = dsp_ack_auto_slot(d);
         if (slot && *slot) {

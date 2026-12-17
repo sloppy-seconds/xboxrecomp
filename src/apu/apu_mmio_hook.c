@@ -191,3 +191,29 @@ bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
     return false;
 }
 #endif
+
+#if defined(__EMSCRIPTEN__)
+/* wasm: no trap and no decoder. The lifted code's loads and stores in the APU's
+ * trapped range (xbox_memory_layout.c: 0xFE800000..0xFE82FFFF, the VP page's
+ * reads excepted) call these with the access the decoder would have produced,
+ * split into 32-bit halves as the POSIX wrappers do. */
+uint64_t apu_hook_wasm_read(uint32_t off, int size)
+{
+    if (size == 8) {
+        uint64_t lo = mcpx_apu_mmio_read(g_apu_state, off, 4);
+        uint64_t hi = mcpx_apu_mmio_read(g_apu_state, off + 4, 4);
+        return lo | (hi << 32);
+    }
+    return mcpx_apu_mmio_read(g_apu_state, off, (unsigned)size);
+}
+
+void apu_hook_wasm_write(uint32_t off, uint64_t v, int size)
+{
+    if (size == 8) {
+        mcpx_apu_mmio_write(g_apu_state, off, (uint32_t)v, 4);
+        mcpx_apu_mmio_write(g_apu_state, off + 4, (uint32_t)(v >> 32), 4);
+        return;
+    }
+    mcpx_apu_mmio_write(g_apu_state, off, v, (unsigned)size);
+}
+#endif
