@@ -812,8 +812,16 @@ void nv2a_pb_scan(uint32_t put_phys)
     }
     walk_start = s_get;
     pb_ring_note(put);
-    if (s_exec_enabled)
+    if (s_exec_enabled) {
+        extern void nv2a_pb_exec_walk_begin(void);
         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
+        /* The flip hold's vblank, as nv2a_pb_scan_segment takes it. Without
+         * it every flip was measured from vblank 0: never late, so a late
+         * flip never restarted the schedule from the count, and after any
+         * stall the title ran unheld until the targets (+interval a flip)
+         * caught the clock up -- a slowdown, then a burst. */
+        nv2a_pb_exec_walk_begin();
+    }
 
     pb_consume(mem, put, s_get, &words);      /* the method PUT stalled inside */
 
