@@ -940,6 +940,7 @@ static uint32_t s_surf_len;         /* bytes in its allocation, 0 = unknown */
 
 static uint32_t s_pix_clipped;      /* writes dropped by the bound          */
 
+static int shadow_cpu(void);
 static void clear_surface(uint32_t param)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
@@ -959,7 +960,8 @@ static void clear_surface(uint32_t param)
         s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
                          s_gpu.zstencil_clear);
         s_gpu.clears++;
-        return;
+        if (!shadow_cpu())
+            return;
     }
     if (!(param & NV097_CLEAR_COLOR_MASK))
         return;                            /* depth/stencil only */
@@ -2532,12 +2534,32 @@ static void backend_flush(int textured)
  * times a second. A zero sends the batch to the CPU rasteriser, unchanged from
  * the no-back-end path, which is what makes a GPU back end buildable a state
  * combination at a time instead of all at once. */
+/* RECOMP_PB_SHADOW_CPU=1: a test mode. Everything a back end draws or clears is also
+ * drawn by the CPU rasteriser into guest memory, so one run holds both pictures of
+ * the same flip -- the back end's (its own present) and the CPU's (the guest surface)
+ * -- for comparing them. A comparison across two runs cannot be flip for flip: the
+ * game steps by time, and the CPU rasteriser runs slower than it. Slow; never on by
+ * default. */
+static int shadow_cpu(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_SHADOW_CPU");
+        on = e && e[0] == '1';
+        if (on) fprintf(stderr, "[PB] RECOMP_PB_SHADOW_CPU: the CPU rasteriser also draws what the back end draws\n");
+    }
+    return on;
+}
+static int s_shadow_route;   /* the CPU route of a program batch the back end drew */
+
 static int backend_wants_batch(int textured)
 {
     Nv2aSurface surf;
     Nv2aRenderState rs;
     Nv2aTexture tex;
 
+    if (s_shadow_route)
+        return 0;
     if (!s_backend->accepts)
         return 1;                       /* the back end has no opinion */
     if (s_backend_batch_ok >= 0)
@@ -2604,7 +2626,8 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
             o[k].tc[0][3] = o[k].tc[1][3] = o[k].tc[2][3] = o[k].tc[3][3] = 1.0f;
         }
         s_bcount += 3;
-        return;
+        if (!shadow_cpu())
+            return;
     }
     raster_triangle(p[0], p[1], p[2], argb,
                     textured ? (const float (*)[2])uv : NULL);
@@ -3443,7 +3466,8 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
             backend_from_xf(vc, &o[2]);
             s_bcount += 3;
         }
-        return;
+        if (!shadow_cpu())
+            return;
     }
     for (k = 0; k < 3; k++) {
         if (!s_gpu.xf_seeded)
@@ -3903,8 +3927,12 @@ static void raster_batch_program(void)
         nocache = getenv("RECOMP_VSH_NOCACHE") != NULL;
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
-    if (batch_uses_program() && raster_batch_program_gpu())
-        return;
+    s_shadow_route = 0;
+    if (batch_uses_program() && raster_batch_program_gpu()) {
+        if (!shadow_cpu())
+            return;
+        s_shadow_route = 1;     /* and the CPU route below, which the back end must not take */
+    }
     use_cache = !nocache && !nv2a_vsh_cxt_write();
     if (use_cache && ++s_xfc_g == 0) {
         memset(s_xfc_gen, 0, sizeof s_xfc_gen);
@@ -4080,6 +4108,7 @@ static void raster_batch(void)
         return;
     if (batch_uses_program() || batch_is_ffp()) {
         raster_batch_program();
+        s_shadow_route = 0;
         return;
     }
     if (!batch_is_screen_space()) {
