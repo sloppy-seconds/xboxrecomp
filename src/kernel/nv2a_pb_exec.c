@@ -5169,6 +5169,18 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();
+        /* Name the finished surface before the back end syncs it: present_sync
+         * reads the window's surface (dah_fb_flip_get in a host), and until it
+         * is set here that is the PREVIOUS flip's -- the other buffer, whose
+         * readback left the page two flips behind. */
+        if (s_gpu.pitch) {
+            uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset;
+            if (done) {
+                xbox_FramebufferWindowSet(dma_resolve(done),
+                                          s_gpu.drawn_offset ? s_gpu.drawn_pitch : s_gpu.pitch);
+                xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
+            }
+        }
         if (s_backend_present_sync)
             s_backend_present_sync();
         /* Hand the window a copy of the frame just finished.
