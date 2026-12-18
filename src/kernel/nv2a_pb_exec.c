@@ -5194,6 +5194,16 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             if (done) {
                 xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                 xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
+#ifdef __EMSCRIPTEN__
+                /* A browser page draws the frame itself and needs its rectangle
+                 * and pixel size, which the window entry points do not carry. */
+                if (s_gpu.drawn_offset) {
+                    extern void xbox_FramebufferWindowPresentRect(uint32_t, uint32_t, uint32_t,
+                                                                  uint32_t, uint32_t);
+                    xbox_FramebufferWindowPresentRect(s_gpu.drawn_x, s_gpu.drawn_y, s_gpu.drawn_w,
+                                                      s_gpu.drawn_h, s_gpu.drawn_bpp);
+                }
+#endif
                 xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
             }
         }
