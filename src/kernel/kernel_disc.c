@@ -65,6 +65,8 @@ typedef struct {
 } disc_node;
 
 static char       s_image[MAX_PATH];
+static int        s_image_fd = -1;  /* xbox_disc_mount_fd: our copy of the image's
+                                     * descriptor. -1: mounted by path */
 static size_t     s_image_len;
 static int        s_mounted;
 static time_t     s_mtime;
@@ -74,7 +76,10 @@ static disc_node *s_nodes;
 static int        s_count, s_cap;
 
 /* Per-fd state of the open disc files, indexed by fd. */
-typedef struct { int used; xbox_disc_ent e; } fd_slot;
+/* pos is the file position, in the file's own terms. The host's own position
+ * cannot carry it: with an image mounted from a descriptor every open file is
+ * a duplicate of that one, and duplicates share one position. */
+typedef struct { int used; int64_t pos; xbox_disc_ent e; } fd_slot;
 static fd_slot *s_fds;
 static int      s_fds_cap;
 static pthread_mutex_t s_fds_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -210,28 +215,24 @@ static void unmount(void)
     s_nodes = NULL;
     s_count = s_cap = 0;
     s_mounted = 0;
+    if (s_image_fd >= 0)
+        close(s_image_fd);
+    s_image_fd = -1;
     s_image[0] = '\0';
     s_image_len = 0;
 }
 
-int xbox_disc_mount(const char *image, char *err, size_t errlen)
+/* The volume behind `fd`, served under the path `image`. Closes fd, unless
+ * `keep`: then it becomes s_image_fd. */
+static int mount_open(int fd, int keep, const char *image, char *err, size_t errlen)
 {
-    char dummy[8];
     struct stat st;
-    int fd, found = 0, budget = 1 << 20;
+    int found = 0, budget = 1 << 20;
     uint32_t root_sector = 0, root_size = 0;
 
-    if (!err) { err = dummy; errlen = sizeof dummy; }
-    err[0] = '\0';
-    unmount();
-    if (strlen(image) >= sizeof s_image) {
-        snprintf(err, errlen, "path too long");
-        return 0;
-    }
-    fd = open(image, O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        snprintf(err, errlen, "cannot open: %s", strerror(fd < 0 ? errno : EISDIR));
-        if (fd >= 0) close(fd);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        snprintf(err, errlen, "not a plain file");
+        close(fd);
         return 0;
     }
     s_image_size = st.st_size;
@@ -259,7 +260,10 @@ int xbox_disc_mount(const char *image, char *err, size_t errlen)
         unmount();
         return 0;
     }
-    close(fd);
+    if (keep)
+        s_image_fd = fd;
+    else
+        close(fd);
     snprintf(s_image, sizeof s_image, "%s", image);
     s_image_len = strlen(s_image);
     while (s_image_len > 1 && s_image[s_image_len - 1] == '/')
@@ -268,6 +272,46 @@ int xbox_disc_mount(const char *image, char *err, size_t errlen)
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "disc image %s: %d entries, game partition at 0x%llX",
              s_image, s_count - 1, (unsigned long long)s_base);
     return 1;
+}
+
+int xbox_disc_mount(const char *image, char *err, size_t errlen)
+{
+    char dummy[8];
+    int fd;
+
+    if (!err) { err = dummy; errlen = sizeof dummy; }
+    err[0] = '\0';
+    unmount();
+    if (strlen(image) >= sizeof s_image) {
+        snprintf(err, errlen, "path too long");
+        return 0;
+    }
+    fd = open(image, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(err, errlen, "cannot open: %s", strerror(errno));
+        return 0;
+    }
+    return mount_open(fd, 0, image, err, errlen);
+}
+
+int xbox_disc_mount_fd(int fd, const char *name, char *err, size_t errlen)
+{
+    char dummy[8];
+    int own;
+
+    if (!err) { err = dummy; errlen = sizeof dummy; }
+    err[0] = '\0';
+    unmount();
+    if (!name || name[0] != '/' || strlen(name) >= sizeof s_image) {
+        snprintf(err, errlen, "the name must be an absolute path");
+        return 0;
+    }
+    own = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (own < 0) {
+        snprintf(err, errlen, "bad descriptor %d: %s", fd, strerror(errno));
+        return 0;
+    }
+    return mount_open(own, 1, name, err, errlen);
 }
 
 const char *xbox_disc_image(void)
@@ -346,7 +390,13 @@ time_t xbox_disc_mtime(void)
 
 int xbox_disc_open_fd(void)
 {
-    return s_mounted ? open(s_image, O_RDONLY | O_CLOEXEC) : -1;
+    if (!s_mounted)
+        return -1;
+    /* Not reopened through /proc/self/fd: that asks for the file's own
+     * permissions again, which an app handed a descriptor may not have. */
+    if (s_image_fd >= 0)
+        return fcntl(s_image_fd, F_DUPFD_CLOEXEC, 3);
+    return open(s_image, O_RDONLY | O_CLOEXEC);
 }
 
 void xbox_disc_fd_set(int fd, const xbox_disc_ent *e)
@@ -368,6 +418,7 @@ void xbox_disc_fd_set(int fd, const xbox_disc_ent *e)
     }
     if (fd < s_fds_cap) {
         s_fds[fd].used = 1;
+        s_fds[fd].pos = 0;
         s_fds[fd].e = *e;
     }
     pthread_mutex_unlock(&s_fds_lock);
@@ -392,6 +443,24 @@ int xbox_disc_fd(int fd, xbox_disc_ent *out)
     }
     pthread_mutex_unlock(&s_fds_lock);
     return used;
+}
+
+int64_t xbox_disc_fd_pos(int fd)
+{
+    int64_t pos = 0;
+    pthread_mutex_lock(&s_fds_lock);
+    if (fd >= 0 && fd < s_fds_cap && s_fds[fd].used)
+        pos = s_fds[fd].pos;
+    pthread_mutex_unlock(&s_fds_lock);
+    return pos;
+}
+
+void xbox_disc_fd_set_pos(int fd, int64_t pos)
+{
+    pthread_mutex_lock(&s_fds_lock);
+    if (fd >= 0 && fd < s_fds_cap && s_fds[fd].used)
+        s_fds[fd].pos = pos;
+    pthread_mutex_unlock(&s_fds_lock);
 }
 
 int xbox_disc_read_file(const char *rel, void **data, size_t *size)
@@ -429,6 +498,11 @@ int xbox_disc_mount(const char *image, char *err, size_t errlen)
     if (err && errlen)
         snprintf(err, errlen, "disc images are not supported on this host yet");
     return 0;
+}
+int xbox_disc_mount_fd(int fd, const char *name, char *err, size_t errlen)
+{
+    (void)fd;
+    return xbox_disc_mount(name, err, errlen);
 }
 const char *xbox_disc_image(void) { return NULL; }
 int xbox_disc_read_file(const char *rel, void **data, size_t *size)

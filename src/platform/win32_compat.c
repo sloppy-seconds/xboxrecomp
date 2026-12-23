@@ -40,6 +40,9 @@
 #else
 #include <sys/sysinfo.h>
 #endif
+#if defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
 
 /* ===================================================================== */
 /* Last-error (thread-local)                                             */
@@ -1087,7 +1090,7 @@ static void *thread_trampoline(void *arg)
         for (i = 0; i < (int)(8 * sizeof s_process_mask) && i < CPU_SETSIZE; i++)
             if (s_process_mask & ((DWORD_PTR)1 << i))
                 CPU_SET(i, &set);
-        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+        sched_setaffinity(0, sizeof set, &set);     /* 0: this thread */
     }
 #endif
 
@@ -1127,6 +1130,11 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
     pthread_attr_init(&attr);
     if (stackSize)
         pthread_attr_setstacksize(&attr, stackSize < 65536 ? 65536 : stackSize);
+#if defined(__ANDROID__)
+    else    /* bionic's default is 1 MB. These threads run lifted code, whose
+             * host frames were only ever tried with glibc's 8 MB. */
+        pthread_attr_setstacksize(&attr, (size_t)8 << 20);
+#endif
 
     if (pthread_create(&o->thread, &attr, thread_trampoline, o) != 0) {
         pthread_attr_destroy(&attr);
@@ -1205,6 +1213,13 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD) return FALSE;
+#if defined(__ANDROID__)
+    /* bionic has no pthread_cancel, by design. Refuse, rather than report a
+     * thread gone that is still running. */
+    (void)exitCode;
+    fprintf(stderr, "  [THREAD] TerminateThread is not available on Android\n");
+    return FALSE;
+#else
     pthread_cancel(o->thread);
     pthread_mutex_lock(&o->lock);
     o->exit_code = exitCode;
@@ -1213,6 +1228,7 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
     return TRUE;
+#endif
 }
 
 BOOL SetThreadPriority(HANDLE h, int priority)
@@ -1241,6 +1257,10 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
         DWORD_PTR prev = 0;
         cpu_set_t set;
         int i;
+#if defined(__ANDROID__)    /* bionic has only the calls by thread id */
+#define pthread_getaffinity_np(t, n, s) sched_getaffinity(pthread_gettid_np(t), n, s)
+#define pthread_setaffinity_np(t, n, s) sched_setaffinity(pthread_gettid_np(t), n, s)
+#endif
         if (pthread_getaffinity_np(th, sizeof set, &set) == 0)
             for (i = 0; i < (int)(8 * sizeof prev) && i < CPU_SETSIZE; i++)
                 if (CPU_ISSET(i, &set))
@@ -1763,7 +1783,12 @@ VOID SecureZeroMemory(PVOID ptr, SIZE_T cnt)
 #if defined(__APPLE__)
     memset_s(ptr, cnt, 0, cnt);
 #else
+#if defined(__ANDROID__)    /* no explicit_bzero in bionic */
+    memset(ptr, 0, cnt);
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#else
     explicit_bzero(ptr, cnt);
+#endif
 #endif
 }
 
@@ -2081,6 +2106,9 @@ static int anon_map_fd(const char *name)
     int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (fd >= 0) shm_unlink(shm_name);
     return fd;
+#elif defined(__ANDROID__)
+    /* The wrapper is API 30; the call itself is older. */
+    return (int)syscall(__NR_memfd_create, name ? name : "xbox_map", 0);
 #else
     return memfd_create(name ? name : "xbox_map", 0);
 #endif

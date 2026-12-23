@@ -1273,7 +1273,7 @@ static int posix_obj_path(PXBOX_OBJECT_ATTRIBUTES oa, char* host_path, size_t n)
  *
  * When a disc image is mounted, a translated path under the image's own path
  * is a file on the disc. Those are answered here, read-only, and an open one
- * is a descriptor of the image positioned inside the file: reads are clamped
+ * is a descriptor of the image with a position of its own: reads are clamped
  * to the file, and positions and sizes are the file's, not the image's. */
 
 /* A stat for a disc entry, so the info classes below need no second copy. */
@@ -1334,7 +1334,6 @@ static int disc_create(const char *host_path, ACCESS_MASK access, ULONG disposit
         if (fd < 0) {
             st = errno_to_status(errno); err = 4;
         } else {
-            lseek(fd, (off_t)e.offset, SEEK_SET);
             if (fd < FATX_PENDING_MAX)
                 s_overwrite_pending[fd] = 0;
             xbox_disc_fd_set(fd, &e);
@@ -1518,14 +1517,13 @@ NTSTATUS __stdcall xbox_NtReadFile(
         if (ByteOffset && ByteOffset->QuadPart >= 0) {
             pos = (uint64_t)ByteOffset->QuadPart;
         } else {
-            off_t cur = lseek(fd, 0, SEEK_CUR);
-            pos = cur > (off_t)de.offset ? (uint64_t)cur - de.offset : 0;
+            pos = (uint64_t)xbox_disc_fd_pos(fd);
         }
         if (pos < de.size)
             want = (de.size - pos) < Length ? (size_t)(de.size - pos) : Length;
         n = want ? pread(fd, Buffer, want, (off_t)(de.offset + pos)) : 0;
         if (n >= 0)
-            lseek(fd, (off_t)(de.offset + pos + (uint64_t)n), SEEK_SET);
+            xbox_disc_fd_set_pos(fd, (int64_t)(pos + (uint64_t)n));
     } else {
         overwrite_settle(fd);
         if (ByteOffset && ByteOffset->QuadPart >= 0)
@@ -1660,10 +1658,8 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         }
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            off_t pos = lseek(fd, 0, SEEK_CUR);
+            off_t pos = on_disc ? (off_t)xbox_disc_fd_pos(fd) : lseek(fd, 0, SEEK_CUR);
             if (pos < 0) return STATUS_UNSUCCESSFUL;
-            if (on_disc)
-                pos = pos > (off_t)de.offset ? pos - (off_t)de.offset : 0;
             info->CurrentByteOffset.QuadPart = pos;
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_POSITION_INFORMATION);
@@ -1705,10 +1701,11 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            xbox_disc_ent de;
-            off_t base = xbox_disc_fd(fd, &de) ? (off_t)de.offset : 0;
-            if (info->CurrentByteOffset.QuadPart < 0
-                    || lseek(fd, base + (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
+            if (info->CurrentByteOffset.QuadPart < 0)
+                return STATUS_UNSUCCESSFUL;
+            if (xbox_disc_fd(fd, NULL))
+                xbox_disc_fd_set_pos(fd, info->CurrentByteOffset.QuadPart);
+            else if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;

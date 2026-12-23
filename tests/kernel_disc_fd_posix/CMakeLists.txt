@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.20)
+project(kernel_disc_fd_posix C)
+if(WIN32)
+    message(FATAL_ERROR "The disc image backend is POSIX only")
+endif()
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../../src/platform platform)
+add_executable(kernel_disc_fd_posix_test test_main.c ../../src/kernel/kernel_disc.c
+    ../../src/kernel/kernel_file.c ../../src/kernel/kernel_path.c)
+target_include_directories(kernel_disc_fd_posix_test PRIVATE ../../src/kernel)
+target_link_libraries(kernel_disc_fd_posix_test PRIVATE platform)
+enable_testing()
+add_test(NAME kernel_disc_fd_posix COMMAND kernel_disc_fd_posix_test)
