@@ -2652,7 +2652,10 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
  * the title does reads it back, so a float buffer per zeta offset is enough. */
 #define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
 #define NV_ZBUF_H 1024
-static struct { uint32_t offset; float *z; } s_zbufs[4];
+/* A clear is only noted, and done when something next reads the buffer: with a
+ * back end drawing, nothing does, and the fill was 7% of the drawing thread on
+ * a Quest 2. */
+static struct { uint32_t offset; float *z; int clear_due; float clear_to; } s_zbufs[4];
 static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
 static int s_zbuf_next;
 
@@ -2664,14 +2667,24 @@ static float zclear_value(void)
                    : (float)(s_gpu.zstencil_clear >> 8);
 }
 
+static void zbuf_fill(int i, float v)
+{
+    size_t k;
+    for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
+        s_zbufs[i].z[k] = v;
+    s_zbufs[i].clear_due = 0;
+}
+
 static float *zbuf_current(int create)
 {
     int i;
-    size_t k;
 
     for (i = 0; i < 4; i++)
-        if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset)
+        if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset) {
+            if (s_zbufs[i].clear_due)
+                zbuf_fill(i, s_zbufs[i].clear_to);
             return s_zbufs[i].z;
+        }
     if (!create)
         return NULL;
     i = s_zbuf_next++ & 3;
@@ -2680,18 +2693,23 @@ static float *zbuf_current(int create)
     if (!s_zbufs[i].z)
         return NULL;
     s_zbufs[i].offset = s_gpu.zeta_offset;
-    for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
-        s_zbufs[i].z[k] = 3.4e38f;
+    zbuf_fill(i, 3.4e38f);
     return s_zbufs[i].z;
 }
 
 static void zbuf_clear(void)
 {
-    float *z = zbuf_current(1), v = zclear_value();
-    size_t k;
-    if (z)
-        for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
-            z[k] = v;
+    int i;
+    for (i = 0; i < 4; i++)
+        if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset)
+            break;
+    if (i == 4) {
+        if (!zbuf_current(1))
+            return;
+        i = (s_zbuf_next - 1) & 3;
+    }
+    s_zbufs[i].clear_due = 1;
+    s_zbufs[i].clear_to = zclear_value();
 }
 
 static int depth_pass(float z, float stored)
